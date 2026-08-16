@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>recall · 会话详情</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<main class="wrap">
+  <div id="detail-head"></div>
+  <div class="cols">
+    <section id="transcript" class="transcript"></section>
+    <aside class="side">
+      <div class="card">
+        <h3>Git 关联</h3>
+        <div id="links"></div>
+        <form id="link-form">
+          <input name="repo_url" placeholder="repo url" required>
+          <input name="commit_hash" placeholder="commit hash" required>
+          <input name="note" placeholder="备注（可选）">
+          <button class="btn" type="submit">添加关联</button>
+        </form>
+      </div>
+    </aside>
+  </div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

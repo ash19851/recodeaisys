@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>recall · 用户管理</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<main class="wrap narrow">
+  <h2>用户管理</h2>
+  <form id="user-form" class="card">
+    <div class="filter-row">
+      <input name="username" placeholder="用户名" required>
+      <input name="password" type="password" placeholder="密码" required>
+      <label class="check"><input type="checkbox" name="is_admin"> 管理员</label>
+      <button class="btn primary" type="submit">创建用户</button>
+    </div>
+  </form>
+  <div id="user-list"></div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

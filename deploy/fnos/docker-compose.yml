@@ -1,0 +1,27 @@
+# docker-compose.yml — fnOS 预构建部署
+# 配合本目录的 Dockerfile + recall 静态二进制使用，NAS 上无需编译。
+services:
+  recall:
+    build: .
+    image: recordaisys/recall:latest
+    container_name: recall
+    ports:
+      - "8080:8080"          # 局域网访问端口；公网经 Caddy 反代时可改为 127.0.0.1:8080:8080
+    volumes:
+      - ./data:/data         # SQLite 数据，直接在飞牛文件管理中可见、可备份
+      - /etc/localtime:/etc/localtime:ro
+    restart: unless-stopped
+
+  # —— 公网访问（可选）：取消注释，并把 Caddyfile 里的域名换成自己的 ——
+  # 前提：你有域名解析到家里公网 IP，且路由器把 80/443 转发到这台 NAS。
+  # caddy:
+  #   image: caddy:2-alpine
+  #   container_name: recall-caddy
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #     - ./caddy-data:/data
+  #   restart: unless-stopped
+  # 同时把上面 recall 的 ports 改为 "127.0.0.1:8080:8080"，不直接对外。

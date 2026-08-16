@@ -1,0 +1,11 @@
+services:
+  recall:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - recall-data:/data
+    restart: unless-stopped
+
+volumes:
+  recall-data:

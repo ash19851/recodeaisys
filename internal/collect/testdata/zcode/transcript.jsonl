@@ -1,0 +1,6 @@
+{"type":"system","content":"Session started","timestamp":"2026-02-01T10:00:00Z"}
+{"type":"user","message":{"role":"user","content":"帮我重构这个模块"},"timestamp":"2026-02-01T10:00:01Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"好的，先看结构"}]},"timestamp":"2026-02-01T10:00:02Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file":"a.go","new":"..."}}]},"timestamp":"2026-02-01T10:00:03Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"edit ok"}]},"timestamp":"2026-02-01T10:00:04Z"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"重构完成"}]},"timestamp":"2026-02-01T10:00:05Z"}

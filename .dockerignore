@@ -1,0 +1,15 @@
+# Local Go toolchain (vendored in-repo, huge)
+.tools/
+
+# VCS
+.git/
+.gitignore
+
+# Local databases / test artifacts
+*.db
+*.db-wal
+*.db-shm
+
+# Editor / OS noise
+*.swp
+.DS_Store

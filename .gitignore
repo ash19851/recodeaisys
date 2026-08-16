@@ -1,0 +1,7 @@
+.tools/
+*.db
+*.db-wal
+*.db-shm
+deploy/fnos/recall
+deploy/fnos/data/
+deploy/fnos/caddy-data/

@@ -1,0 +1,6 @@
+{"type":"session.start","session_id":"s_fixture_1","ts":1767225600}
+{"type":"user","id":"msg_u1","content":"修复登录页面的 bug","created_at":"2026-01-01T08:00:00+08:00"}
+{"type":"assistant","id":"msg_a1","content":"我先看一下相关代码","created_at":"2026-01-01T08:00:05+08:00"}
+{"type":"tool_call","id":"msg_t1","tool_name":"bash","content":"{\"cmd\":\"grep login *.go\"}","created_at":"2026-01-01T08:00:10+08:00"}
+{"type":"tool_result","id":"msg_r1","tool_name":"bash","content":"login.go:42: bug here","created_at":"2026-01-01T08:00:12+08:00"}
+{"type":"assistant","id":"msg_a2","content":"修好了，改动在 login.go","created_at":"2026-01-01T08:01:00+08:00"}

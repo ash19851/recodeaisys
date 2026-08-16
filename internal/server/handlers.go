@@ -1,0 +1,449 @@
+package server
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"recordaisys/internal/auth"
+	"recordaisys/internal/store"
+)
+
+// ---- JSON DTOs ----
+
+type sessionJSON struct {
+	ID                int64  `json:"id"`
+	Agent             string `json:"agent"`
+	ExternalSessionID string `json:"external_session_id"`
+	Title             string `json:"title"`
+	Cwd               string `json:"cwd"`
+	RepoURL           string `json:"repo_url"`
+	StartedAt         string `json:"started_at"`
+	UpdatedAt         string `json:"updated_at"`
+	IsFinal           bool   `json:"is_final"`
+}
+
+type messageJSON struct {
+	Seq               int64   `json:"seq"`
+	ExternalMessageID *string `json:"external_message_id"`
+	Role              string  `json:"role"`
+	Content           string  `json:"content"`
+	ToolName          *string `json:"tool_name"`
+	CreatedAt         string  `json:"created_at"`
+}
+
+type gitLinkJSON struct {
+	ID         int64   `json:"id"`
+	RepoURL    string  `json:"repo_url"`
+	CommitHash string  `json:"commit_hash"`
+	Note       *string `json:"note"`
+	CreatedBy  string  `json:"created_by"`
+	CreatedAt  string  `json:"created_at"`
+}
+
+type tokenJSON struct {
+	ID         int64   `json:"id"`
+	Name       string  `json:"name"`
+	CreatedAt  string  `json:"created_at"`
+	LastUsedAt *string `json:"last_used_at"`
+}
+
+func toSessionJSON(s *store.Session) sessionJSON {
+	return sessionJSON{
+		ID: s.ID, Agent: s.Agent, ExternalSessionID: s.ExternalSessionID,
+		Title: s.Title, Cwd: s.Cwd, RepoURL: s.RepoURL,
+		StartedAt: s.StartedAt, UpdatedAt: s.UpdatedAt, IsFinal: s.IsFinal,
+	}
+}
+
+func toMessageJSON(m *store.Message) messageJSON {
+	return messageJSON{
+		Seq: m.Seq, ExternalMessageID: m.ExternalMessageID, Role: m.Role,
+		Content: m.Content, ToolName: m.ToolName, CreatedAt: m.CreatedAt,
+	}
+}
+
+func toGitLinkJSON(l *store.GitLink) gitLinkJSON {
+	return gitLinkJSON{
+		ID: l.ID, RepoURL: l.RepoURL, CommitHash: l.CommitHash,
+		Note: l.Note, CreatedBy: l.CreatedBy, CreatedAt: l.CreatedAt,
+	}
+}
+
+func toTokenJSON(t *store.APIToken) tokenJSON {
+	return tokenJSON{ID: t.ID, Name: t.Name, CreatedAt: t.CreatedAt, LastUsedAt: t.LastUsedAt}
+}
+
+func pathID(r *http.Request, name string) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// ---- handlers ----
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	u, err := s.st.GetUserByUsername(req.Username)
+	if err != nil || u == nil || !auth.CheckPassword(u.PasswordBcrypt, req.Password) {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	s.au.IssueSessionCookie(w, r, u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.au.ClearSessionCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin,
+	})
+}
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.st.ListUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	out := make([]map[string]any, 0, len(users))
+	for _, u := range users {
+		out = append(out, map[string]any{
+			"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin, "created_at": u.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": out})
+}
+
+var validRoles = map[string]bool{
+	"user": true, "assistant": true, "tool_call": true, "tool_result": true, "system": true,
+}
+
+func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	var req struct {
+		Agent             string `json:"agent"`
+		ExternalSessionID string `json:"external_session_id"`
+		Title             string `json:"title"`
+		Cwd               string `json:"cwd"`
+		StartedAt         string `json:"started_at"`
+		Final             bool   `json:"final"`
+		RepoURL           string `json:"repo_url"`
+		HeadCommit        string `json:"head_commit"`
+		NewCommits        []struct {
+			RepoURL    string `json:"repo_url"`
+			CommitHash string `json:"commit_hash"`
+		} `json:"new_commits"`
+		Messages []struct {
+			Seq               int64   `json:"seq"`
+			ExternalMessageID *string `json:"external_message_id"`
+			Role              string  `json:"role"`
+			Content           string  `json:"content"`
+			ToolName          *string `json:"tool_name"`
+			CreatedAt         string  `json:"created_at"`
+		} `json:"messages"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Agent == "" || req.ExternalSessionID == "" {
+		writeError(w, http.StatusBadRequest, "agent and external_session_id are required")
+		return
+	}
+	for _, m := range req.Messages {
+		if !validRoles[m.Role] {
+			writeError(w, http.StatusBadRequest, "invalid message role: "+m.Role)
+			return
+		}
+	}
+
+	in := store.IngestInput{
+		Session: store.SessionUpsert{
+			UserID:            u.ID,
+			Agent:             req.Agent,
+			ExternalSessionID: req.ExternalSessionID,
+			Title:             req.Title,
+			Cwd:               req.Cwd,
+			RepoURL:           req.RepoURL,
+			StartedAt:         req.StartedAt,
+			Final:             req.Final,
+		},
+	}
+	if req.RepoURL != "" && req.HeadCommit != "" {
+		in.Links = append(in.Links, store.LinkInput{RepoURL: req.RepoURL, CommitHash: req.HeadCommit})
+	}
+	for _, c := range req.NewCommits {
+		if c.RepoURL == "" || c.CommitHash == "" {
+			writeError(w, http.StatusBadRequest, "new_commits entries need repo_url and commit_hash")
+			return
+		}
+		in.Links = append(in.Links, store.LinkInput{RepoURL: c.RepoURL, CommitHash: c.CommitHash})
+	}
+	for _, m := range req.Messages {
+		in.Messages = append(in.Messages, store.Message{
+			Seq: m.Seq, ExternalMessageID: m.ExternalMessageID, Role: m.Role,
+			Content: m.Content, ToolName: m.ToolName, CreatedAt: m.CreatedAt,
+		})
+	}
+
+	sessionID, inserted, err := s.st.Ingest(r.Context(), in)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "ingest failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":        sessionID,
+		"messages_inserted": inserted,
+	})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	q := r.URL.Query()
+	f := store.SessionFilter{
+		UserID: u.ID,
+		Repo:   q.Get("repo"),
+		Commit: q.Get("commit"),
+		Agent:  q.Get("agent"),
+		Query:  q.Get("q"),
+	}
+	for name, dst := range map[string]*string{"from": &f.From, "to": &f.To} {
+		v := q.Get(name)
+		if v == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, name+" must be RFC3339")
+			return
+		}
+		*dst = t.UTC().Format(time.RFC3339)
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		f.Limit = n
+	}
+	if v := q.Get("offset"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		f.Offset = n
+	}
+
+	sessions, total, err := s.st.ListSessions(f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	out := make([]sessionJSON, 0, len(sessions))
+	for _, sess := range sessions {
+		out = append(out, toSessionJSON(sess))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": out, "total": total})
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	sess, err := s.st.GetSession(id, u.ID)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	msgs, err := s.st.ListMessages(sess.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	links, err := s.st.ListGitLinks(sess.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	msgsOut := make([]messageJSON, 0, len(msgs))
+	for _, m := range msgs {
+		msgsOut = append(msgsOut, toMessageJSON(m))
+	}
+	linksOut := make([]gitLinkJSON, 0, len(links))
+	for _, l := range links {
+		linksOut = append(linksOut, toGitLinkJSON(l))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":   toSessionJSON(sess),
+		"messages":  msgsOut,
+		"git_links": linksOut,
+	})
+}
+
+func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if _, err := s.st.GetSession(id, u.ID); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	var req struct {
+		RepoURL    string  `json:"repo_url"`
+		CommitHash string  `json:"commit_hash"`
+		Note       *string `json:"note"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.RepoURL == "" || req.CommitHash == "" {
+		writeError(w, http.StatusBadRequest, "repo_url and commit_hash are required")
+		return
+	}
+	link, created, err := s.st.AddGitLink(id, req.RepoURL, req.CommitHash, req.Note, "manual")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "insert failed")
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, toGitLinkJSON(link))
+}
+
+func (s *Server) handleDeleteLink(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid link id")
+		return
+	}
+	if err := s.st.DeleteGitLink(id, u.ID); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "link not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "delete failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		IsAdmin  bool   `json:"is_admin"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Username == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "username and password are required")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "hash failed")
+		return
+	}
+	u, err := s.st.CreateUser(req.Username, hash, req.IsAdmin)
+	if err == store.ErrConflict {
+		writeError(w, http.StatusConflict, "username already taken")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "insert failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin,
+	})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Name == "" {
+		req.Name = "default"
+	}
+	token, hash, err := auth.GenerateAPIToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "token generation failed")
+		return
+	}
+	t, err := s.st.CreateAPIToken(u.ID, req.Name, hash)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "insert failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": t.ID, "name": t.Name, "token": token, "created_at": t.CreatedAt,
+	})
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	tokens, err := s.st.ListAPITokens(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	out := make([]tokenJSON, 0, len(tokens))
+	for _, t := range tokens {
+		out = append(out, toTokenJSON(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
+}
+
+func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid token id")
+		return
+	}
+	if err := s.st.DeleteAPIToken(u.ID, id); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "token not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "delete failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

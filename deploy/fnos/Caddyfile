@@ -1,0 +1,21 @@
+# recordaisys 的 Caddy 反代示例。
+#
+# 用法：
+#   1. 让 Caddy 与 recall 在同一个 docker network（例如把本文件对应的
+#      Caddy 服务加进 docker-compose.yml，或
+#      docker network connect <net> caddy），服务名 recall 即可解析。
+#   2. 把 your-domain.com 换成你的域名；DNS A 记录指向本机。
+#   3. Caddy 会自动向 Let's Encrypt 申请并续期 TLS 证书（80/443 需对外开放），
+#      应用自身不做 TLS。
+#   4. 启动：caddy run --config Caddyfile.example
+#      （或用官方 caddy docker 镜像挂载本文件与所需网络）
+
+your-domain.com {
+	# 自动 HTTPS：Caddy 为该域名签发并续期证书
+	encode zstd gzip
+
+	reverse_proxy recall:8080 {
+		# 上传是中小 JSON，无需调大；如遇超大转录可打开下一行
+		# request_body max_size 64MB
+	}
+}

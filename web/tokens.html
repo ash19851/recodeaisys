@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>recall · Token</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<main class="wrap narrow">
+  <h2>API Token</h2>
+  <div id="new-token" class="card reveal" hidden>
+    <p>Token 已创建，<b>只显示这一次</b>，请立即保存到安全位置：</p>
+    <code id="new-token-value"></code>
+  </div>
+  <form id="token-form" class="card">
+    <div class="filter-row">
+      <input name="name" placeholder="token 名称（如 ci、laptop）">
+      <button class="btn primary" type="submit">创建 token</button>
+    </div>
+  </form>
+  <div id="token-list"></div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

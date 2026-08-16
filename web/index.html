@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>recall · 会话</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<main class="wrap">
+  <h2>会话</h2>
+  <form id="filter-form" class="card filter">
+    <div class="filter-row">
+      <input name="q" placeholder="全文搜索对话内容…">
+      <button class="btn primary" type="submit">搜索</button>
+    </div>
+    <div class="filter-row">
+      <input name="agent" placeholder="agent" list="agent-list" class="short">
+      <datalist id="agent-list">
+        <option value="kimi-code"></option>
+        <option value="opencode"></option>
+        <option value="zcode"></option>
+        <option value="manual"></option>
+      </datalist>
+      <input name="repo" placeholder="repo url" class="mid">
+      <input name="commit" placeholder="commit 前缀" class="short">
+      <input name="from" type="datetime-local" class="mid" title="更新时间起">
+      <input name="to" type="datetime-local" class="mid" title="更新时间止">
+    </div>
+  </form>
+  <div id="results"></div>
+  <div id="pager" class="pager"></div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
