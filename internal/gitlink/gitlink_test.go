@@ -16,6 +16,59 @@ func gitCmd(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestNormalizeRepoURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		// scp syntax
+		{"git@github.com:u/r.git", "github.com/u/r"},
+		{"git@GitHub.com:u/r", "github.com/u/r"},
+		{"github.com:u/r.git", "github.com/u/r"},
+		// https / http
+		{"https://github.com/u/r.git", "github.com/u/r"},
+		{"https://github.com/u/r", "github.com/u/r"},
+		{"https://GitHub.com/u/r.git/", "github.com/u/r"},
+		{"http://github.com/u/r", "github.com/u/r"},
+		// ssh with userinfo
+		{"ssh://git@github.com/u/r.git", "github.com/u/r"},
+		{"ssh://github.com/u/r.git", "github.com/u/r"},
+		// git scheme
+		{"git://github.com/u/r.git", "github.com/u/r"},
+		// already canonical stays put
+		{"github.com/u/r", "github.com/u/r"},
+		// trailing noise
+		{"github.com/u/r/", "github.com/u/r"},
+		{"github.com/u/r.git/", "github.com/u/r"},
+		{"github.com/u/r//", "github.com/u/r"},
+		// host lowercase, path case preserved
+		{"git@GitLab.example.COM:Group/MixedCase.git", "gitlab.example.com/Group/MixedCase"},
+		{"https://gitlab.example.com/Group/MixedCase", "gitlab.example.com/Group/MixedCase"},
+		// deeper paths and ports pass through
+		{"https://github.com/u/r/tree/main", "github.com/u/r/tree/main"},
+		{"git@github.com:22/u/r.git", "github.com/22/u/r"}, // port folded (documented limit)
+		// non-URL-ish input: trimmed like everything else
+		{"  github.com/u/r.git  ", "github.com/u/r"},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, c := range cases {
+		if got := NormalizeRepoURL(c.in); got != c.want {
+			t.Errorf("NormalizeRepoURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// Equivalence classes: all spellings of one repo must collide.
+	for _, group := range [][]string{
+		{"git@github.com:u/r.git", "https://github.com/u/r.git", "ssh://git@github.com/u/r", "GitHub.com/u/r"},
+		{"git@x.io:a/b.git", "https://X.io/a/b/", "x.io/a/b"},
+	} {
+		first := NormalizeRepoURL(group[0])
+		for _, s := range group[1:] {
+			if NormalizeRepoURL(s) != first {
+				t.Errorf("spellings of one repo diverge: %q → %q vs %q → %q",
+					group[0], first, s, NormalizeRepoURL(s))
+			}
+		}
+	}
+}
+
 func TestDetect(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -25,7 +78,7 @@ func TestDetect(t *testing.T) {
 	gitCmd(t, dir, "remote", "add", "origin", "git@example.com:u/r.git")
 
 	// No commits yet: repo URL known, HEAD absent.
-	if r := Detect(dir, ""); r.RepoURL != "git@example.com:u/r.git" || r.HeadCommit != "" || r.NewCommits != nil {
+	if r := Detect(dir, ""); r.RepoURL != "example.com/u/r" || r.HeadCommit != "" || r.NewCommits != nil {
 		t.Fatalf("empty repo: %+v", r)
 	}
 
@@ -34,7 +87,7 @@ func TestDetect(t *testing.T) {
 
 	// First detection: no lastHead → only HEAD reported.
 	r := Detect(dir, "")
-	if r.RepoURL != "git@example.com:u/r.git" || r.HeadCommit != head1 || r.NewCommits != nil {
+	if r.RepoURL != "example.com/u/r" || r.HeadCommit != head1 || r.NewCommits != nil {
 		t.Fatalf("first: %+v", r)
 	}
 

@@ -6,6 +6,12 @@ FROM alpine:3
 # their executable bit, and COPY preserves the source mode.
 COPY recall /usr/local/bin/recall
 RUN chmod +x /usr/local/bin/recall
+# Run as an unprivileged user; the ./data directory must be writable by
+# uid 1000 (see README.md volume ownership note).
+RUN addgroup -g 1000 recall && adduser -D -u 1000 -G recall recall
+USER recall
 EXPOSE 8080
 VOLUME /data
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 ENTRYPOINT ["/usr/local/bin/recall", "serve", "--addr", ":8080", "--db", "/data/recall.db"]

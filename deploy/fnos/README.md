@@ -87,6 +87,8 @@ recall doctor    # 应全为 OK；若提示 ~/.local/bin 不在 PATH，把它加
 
 - **备份**：数据只有 `./data/recall.db`（含 WAL 文件）。最稳的方式是 `docker compose stop recall`
   后拷贝整个 `data/` 目录再 `start`；不停机时直接 `cp data/recall.db*` 在 WAL 模式下通常也可读，建议在低峰期操作。
+- **volume 属主**：容器以非 root（uid 1000）运行。bind mount 的 `./data` 若属主不对
+  （首次启动报 permission denied），在宿主机执行一次 `chown -R 1000:1000 ./data`。
 - **升级**：在开发机重新 `go build` 出新的 `recall` 二进制替换本目录的旧文件，然后
   `docker compose up -d --build`。SQLite schema 会自动 migrate。
 

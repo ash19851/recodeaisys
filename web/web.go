@@ -5,5 +5,5 @@ import "embed"
 
 // FS holds the UI pages and assets, served by internal/server.
 //
-//go:embed index.html login.html session.html tokens.html users.html app.js style.css
+//go:embed index.html login.html session.html tokens.html users.html projects.html app.js style.css
 var FS embed.FS

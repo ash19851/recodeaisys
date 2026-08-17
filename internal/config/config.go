@@ -85,8 +85,10 @@ func SaveConfig(c *Config) error {
 type SessionState struct {
 	Cursor    int64  `json:"cursor,omitempty"` // last line number already uploaded
 	Head      string `json:"head,omitempty"`   // last reported HEAD commit
+	Task      string `json:"task,omitempty"`   // task label this session is tagged with
 	FinalSent bool   `json:"final_sent,omitempty"`
 	UpdatedAt string `json:"updated_at,omitempty"` // RFC3339 of last successful upload
+	LastError string `json:"last_error,omitempty"` // last failed collect; cleared on the next success
 }
 
 // State is the persisted set of session upload cursors.

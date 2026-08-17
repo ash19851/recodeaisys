@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -11,6 +12,11 @@ import (
 
 // ---- JSON DTOs ----
 
+type snippetJSON struct {
+	Seq  int64  `json:"seq"`
+	Text string `json:"text"`
+}
+
 type sessionJSON struct {
 	ID                int64  `json:"id"`
 	Agent             string `json:"agent"`
@@ -18,9 +24,13 @@ type sessionJSON struct {
 	Title             string `json:"title"`
 	Cwd               string `json:"cwd"`
 	RepoURL           string `json:"repo_url"`
+	Task              string `json:"task"`
 	StartedAt         string `json:"started_at"`
 	UpdatedAt         string `json:"updated_at"`
 	IsFinal           bool   `json:"is_final"`
+	MessageCount      int64  `json:"message_count"`
+	LatestCommit      string `json:"latest_commit,omitempty"`
+	Snippets          []snippetJSON `json:"snippets,omitempty"`
 }
 
 type messageJSON struct {
@@ -44,16 +54,22 @@ type gitLinkJSON struct {
 type tokenJSON struct {
 	ID         int64   `json:"id"`
 	Name       string  `json:"name"`
+	ReadOnly   bool    `json:"read_only"`
 	CreatedAt  string  `json:"created_at"`
 	LastUsedAt *string `json:"last_used_at"`
 }
 
 func toSessionJSON(s *store.Session) sessionJSON {
-	return sessionJSON{
+	out := sessionJSON{
 		ID: s.ID, Agent: s.Agent, ExternalSessionID: s.ExternalSessionID,
-		Title: s.Title, Cwd: s.Cwd, RepoURL: s.RepoURL,
+		Title: s.Title, Cwd: s.Cwd, RepoURL: s.RepoURL, Task: s.Task,
 		StartedAt: s.StartedAt, UpdatedAt: s.UpdatedAt, IsFinal: s.IsFinal,
+		MessageCount: s.MessageCount, LatestCommit: s.LatestCommit,
 	}
+	for _, sn := range s.Snippets {
+		out.Snippets = append(out.Snippets, snippetJSON{Seq: sn.Seq, Text: sn.Text})
+	}
+	return out
 }
 
 func toMessageJSON(m *store.Message) messageJSON {
@@ -71,7 +87,7 @@ func toGitLinkJSON(l *store.GitLink) gitLinkJSON {
 }
 
 func toTokenJSON(t *store.APIToken) tokenJSON {
-	return tokenJSON{ID: t.ID, Name: t.Name, CreatedAt: t.CreatedAt, LastUsedAt: t.LastUsedAt}
+	return tokenJSON{ID: t.ID, Name: t.Name, ReadOnly: t.ReadOnly, CreatedAt: t.CreatedAt, LastUsedAt: t.LastUsedAt}
 }
 
 func pathID(r *http.Request, name string) (int64, bool) {
@@ -85,6 +101,12 @@ func pathID(r *http.Request, name string) (int64, bool) {
 // ---- handlers ----
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !s.login.allow(ip) {
+		log.Printf("login rate-limited from %s", ip)
+		writeError(w, http.StatusTooManyRequests, "too many attempts, wait a minute")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -94,10 +116,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.st.GetUserByUsername(req.Username)
 	if err != nil || u == nil || !auth.CheckPassword(u.PasswordBcrypt, req.Password) {
+		log.Printf("login failed for %q from %s", req.Username, ip)
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	s.au.IssueSessionCookie(w, r, u.ID)
+	log.Printf("login ok for %q from %s", req.Username, ip)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": u.ID, "username": u.Username, "is_admin": u.IsAdmin,
 	})
@@ -141,6 +165,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		ExternalSessionID string `json:"external_session_id"`
 		Title             string `json:"title"`
 		Cwd               string `json:"cwd"`
+		Task              string `json:"task"`
 		StartedAt         string `json:"started_at"`
 		Final             bool   `json:"final"`
 		RepoURL           string `json:"repo_url"`
@@ -167,7 +192,15 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, m := range req.Messages {
 		if !validRoles[m.Role] {
+			log.Printf("ingest rejected: agent=%q session=%q user=%d: invalid message role %q",
+				req.Agent, req.ExternalSessionID, u.ID, m.Role)
 			writeError(w, http.StatusBadRequest, "invalid message role: "+m.Role)
+			return
+		}
+		if m.Seq < 1 {
+			log.Printf("ingest rejected: agent=%q session=%q user=%d: message seq %d < 1",
+				req.Agent, req.ExternalSessionID, u.ID, m.Seq)
+			writeError(w, http.StatusBadRequest, "message seq must be >= 1")
 			return
 		}
 	}
@@ -180,6 +213,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			Title:             req.Title,
 			Cwd:               req.Cwd,
 			RepoURL:           req.RepoURL,
+			Task:              req.Task,
 			StartedAt:         req.StartedAt,
 			Final:             req.Final,
 		},
@@ -201,14 +235,16 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	sessionID, inserted, err := s.st.Ingest(r.Context(), in)
+	sessionID, stats, err := s.st.Ingest(r.Context(), in)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ingest failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id":        sessionID,
-		"messages_inserted": inserted,
+		"session_id":          sessionID,
+		"messages_inserted":   stats.Inserted,
+		"messages_updated":    stats.Updated,
+		"messages_conflicted": stats.Conflicted,
 	})
 }
 
@@ -220,6 +256,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		Repo:   q.Get("repo"),
 		Commit: q.Get("commit"),
 		Agent:  q.Get("agent"),
+		Task:   q.Get("task"),
 		Query:  q.Get("q"),
 	}
 	for name, dst := range map[string]*string{"from": &f.From, "to": &f.To} {
@@ -250,6 +287,10 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		f.Offset = n
 	}
+	// Invalid sort/order values silently fall back to the defaults
+	// (updated_at desc) — the store white-lists them anyway.
+	f.Sort = q.Get("sort")
+	f.Order = q.Get("order")
 
 	sessions, total, err := s.st.ListSessions(f)
 	if err != nil {
@@ -261,6 +302,26 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		out = append(out, toSessionJSON(sess))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out, "total": total})
+}
+
+// handleListProjects serves GET /api/v1/projects: the repo-grouped view of
+// the current user's sessions (repo_url, session count, last activity).
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	projects, err := s.st.ListProjects(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	out := make([]map[string]any, 0, len(projects))
+	for _, p := range projects {
+		out = append(out, map[string]any{
+			"repo_url":      p.RepoURL,
+			"session_count": p.SessionCount,
+			"last_activity": p.LastActivity,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": out})
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -279,7 +340,38 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	msgs, err := s.st.ListMessages(sess.ID)
+	// The detail endpoint fills message_count separately (GetSession does
+	// not carry it).
+	if n, err := s.st.CountMessages(sess.ID); err == nil {
+		sess.MessageCount = n
+	}
+	// Transcript paging (long sessions render in batches): from_seq is the
+	// exclusive upper seq bound ("load earlier"), limit the page size.
+	// Without either parameter the full transcript is returned (compat).
+	fromSeq := int64(0)
+	limit := 0
+	if v := r.URL.Query().Get("from_seq"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid from_seq")
+			return
+		}
+		fromSeq = n
+	}
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > 5000 {
+			writeError(w, http.StatusBadRequest, "invalid limit (1-5000)")
+			return
+		}
+		limit = n
+	}
+	var msgs []*store.Message
+	if fromSeq > 0 || limit > 0 {
+		msgs, err = s.st.ListMessagesBefore(sess.ID, fromSeq, limit)
+	} else {
+		msgs, err = s.st.ListMessages(sess.ID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -302,6 +394,82 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		"messages":  msgsOut,
 		"git_links": linksOut,
 	})
+}
+
+// handleDeleteSession serves DELETE /api/v1/sessions/{id}: removes the
+// session and all its messages/links (retention management, item 15).
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if err := s.st.DeleteSession(id, u.ID); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "delete failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handlePrune serves POST /api/v1/prune {before}: deletes the caller's
+// sessions not updated since `before`, cascading, and reports the count.
+func (s *Server) handlePrune(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	var req struct {
+		Before string `json:"before"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Before == "" {
+		writeError(w, http.StatusBadRequest, "before is required (RFC3339)")
+		return
+	}
+	t, err := time.Parse(time.RFC3339, req.Before)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "before must be RFC3339")
+		return
+	}
+	n, err := s.st.PruneSessions(u.ID, t.UTC().Format(time.RFC3339))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "prune failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions_deleted": n})
+}
+
+// handleListLinks serves GET /api/v1/sessions/{id}/links — the links of a
+// session without its transcript, so link add/delete refreshes stay cheap.
+func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	sess, err := s.st.GetSession(id, u.ID)
+	if isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	links, err := s.st.ListGitLinks(sess.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	linksOut := make([]gitLinkJSON, 0, len(links))
+	for _, l := range links {
+		linksOut = append(linksOut, toGitLinkJSON(l))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"git_links": linksOut})
 }
 
 func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
@@ -394,7 +562,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFrom(r)
 	var req struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		ReadOnly bool   `json:"read_only"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -407,13 +576,13 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "token generation failed")
 		return
 	}
-	t, err := s.st.CreateAPIToken(u.ID, req.Name, hash)
+	t, err := s.st.CreateAPITokenFlag(u.ID, req.Name, hash, req.ReadOnly)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "insert failed")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id": t.ID, "name": t.Name, "token": token, "created_at": t.CreatedAt,
+		"id": t.ID, "name": t.Name, "read_only": t.ReadOnly, "token": token, "created_at": t.CreatedAt,
 	})
 }
 

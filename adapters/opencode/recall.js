@@ -14,7 +14,9 @@
 //   - pulls the full message list via client.session.messages({ path: { id } })
 //     and unwraps the { data, error } result
 //   - maps it to the recall ingest JSON (agent="opencode"; seq is the
-//     1-based part index, so repeated uploads are idempotent server-side)
+//     1-based part index, external_message_id is the stable part id — the
+//     server uses it to update messages whose content changes in place,
+//     e.g. a tool part migrating from input to output)
 //   - pipes the JSON to `recall ingest` over stdin
 //   - all failures are silent: recording must never disturb the agent
 
@@ -22,9 +24,12 @@ import { spawn } from "node:child_process";
 
 const AGENT = "opencode";
 
-// sessionID → part count of the last successful upload; idle fires often,
-// so skip runs where nothing new arrived.
-const lastUploadedCount = new Map();
+// sessionID → signature of the last successful upload; idle fires often, so
+// skip runs whose mapped messages are unchanged. The signature covers
+// content, not just part count: state transitions (pending tool → input →
+// output) keep the part count but must re-send, or the server would never
+// see the tool result.
+const lastSignature = new Map();
 
 export const recallUploadPlugin = async ({ client, directory }) => {
   return {
@@ -38,7 +43,10 @@ export const recallUploadPlugin = async ({ client, directory }) => {
         if (res.error || !Array.isArray(res.data)) return;
         const messages = res.data;
         if (messages.length === 0) return;
-        if (lastUploadedCount.get(sessionID) === partCount(messages)) return;
+
+        const mapped = toIngestMessages(messages);
+        const signature = JSON.stringify(mapped);
+        if (lastSignature.get(sessionID) === signature) return;
 
         let title = "";
         try {
@@ -53,11 +61,11 @@ export const recallUploadPlugin = async ({ client, directory }) => {
           external_session_id: sessionID,
           title,
           cwd: directory ?? "",
-          messages: toIngestMessages(messages),
+          messages: mapped,
         };
 
         await runRecallIngest(payload);
-        lastUploadedCount.set(sessionID, partCount(messages));
+        lastSignature.set(sessionID, signature);
       } catch {
         // silent by design
       }
@@ -65,18 +73,13 @@ export const recallUploadPlugin = async ({ client, directory }) => {
   };
 };
 
-function partCount(messages) {
-  let n = 0;
-  for (const m of messages) n += Array.isArray(m.parts) ? m.parts.length : 0;
-  return n;
-}
-
 // Flatten opencode's [{ info, parts: [...] }] into recall messages.
 // Verified shapes (opencode 1.18.18):
 //   info: { id, role: "user"|"assistant", time: { created: unixMs }, ... }
 //   part: { type: "text", text } | { type: "tool", tool, state: { status,
 //          input, output? } } | other part types (skipped)
-// seq is assigned by loop position across all parts.
+// seq is assigned by loop position across all parts; external_message_id is
+// the part id, which stays stable while the part content evolves.
 function toIngestMessages(messages) {
   const out = [];
   let seq = 0;
@@ -96,13 +99,14 @@ function toIngestMessages(messages) {
 
 function partToMessage(p, infoRole, createdAt) {
   if (!p || typeof p !== "object") return null;
+  const extID = typeof p.id === "string" && p.id !== "" ? p.id : null;
 
   if (p.type === "text" && p.text != null) {
     const role = infoRole === "user" || infoRole === "assistant" || infoRole === "system"
       ? infoRole
       : null;
     if (!role || String(p.text) === "") return null;
-    return { role, content: String(p.text), created_at: createdAt };
+    return { role, content: String(p.text), created_at: createdAt, external_message_id: extID };
   }
 
   // Tool parts: state.input exists while running, output once completed.
@@ -110,10 +114,10 @@ function partToMessage(p, infoRole, createdAt) {
   if (p.type === "tool") {
     const name = typeof p.tool === "string" ? p.tool : "tool";
     if (p.state?.output != null) {
-      return { role: "tool_result", tool_name: name, content: safeString(p.state.output), created_at: createdAt };
+      return { role: "tool_result", tool_name: name, content: safeString(p.state.output), created_at: createdAt, external_message_id: extID };
     }
     if (p.state?.input != null) {
-      return { role: "tool_call", tool_name: name, content: safeString(p.state.input), created_at: createdAt };
+      return { role: "tool_call", tool_name: name, content: safeString(p.state.input), created_at: createdAt, external_message_id: extID };
     }
     return null;
   }

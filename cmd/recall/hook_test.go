@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"recordaisys/internal/config"
 )
@@ -130,9 +132,10 @@ func TestCleanupStaged(t *testing.T) {
 // ---- integration: cmdCollect with --hook-json against a mock server ----
 
 type captureServer struct {
-	mu    sync.Mutex
-	bodys [][]byte
-	srv   *httptest.Server
+	mu     sync.Mutex
+	bodys  [][]byte
+	srv    *httptest.Server
+	failed atomic.Bool
 }
 
 func newCaptureServer(t *testing.T) *captureServer {
@@ -143,6 +146,11 @@ func newCaptureServer(t *testing.T) *captureServer {
 		c.mu.Lock()
 		c.bodys = append(c.bodys, b)
 		c.mu.Unlock()
+		if c.failed.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
 		w.Write([]byte(`{"session_id":5,"messages_inserted":1}`))
 	}))
 	t.Cleanup(c.srv.Close)
@@ -303,4 +311,207 @@ func TestCmdCollectHookJSONWithStagedTranscript(t *testing.T) {
 func quoteJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// A failed upload must not advance the cursor, must keep the staged zcode
+// transcript for retry, and must record last_error in state.json; the next
+// successful upload clears it and cleans the staged copy.
+func TestCmdCollectFailureRecordsLastError(t *testing.T) {
+	c := newCaptureServer(t)
+	setupCollectConfig(t, c.srv.URL)
+
+	staged := filepath.Join(config.TmpDir(), "staged.jsonl")
+	if err := os.MkdirAll(config.TmpDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte(
+		`{"type":"user","content":"must survive a failed upload"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	withStdin(t, `{"session_id":"z_fail","transcript_path":`+quoteJSON(staged)+`}`)
+	c.failed.Store(true)
+	err := cmdCollect([]string{"zcode", "--hook-json"})
+	if err == nil {
+		t.Fatal("collect must fail when the upload fails")
+	}
+
+	st, err := config.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := st.Get("zcode/z_fail")
+	if got.Cursor != 0 {
+		t.Errorf("cursor advanced on failure: %+v", got)
+	}
+	if got.LastError == "" || !strings.Contains(got.LastError, "500") {
+		t.Errorf("last_error not recorded: %+v", got)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged transcript removed on failure: %v", err)
+	}
+
+	// Retry after the server recovers: cursor advances, last_error clears,
+	// staged copy is cleaned.
+	withStdin(t, `{"session_id":"z_fail","transcript_path":`+quoteJSON(staged)+`}`)
+	c.failed.Store(false)
+	if err := cmdCollect([]string{"zcode", "--hook-json"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = config.LoadState()
+	got = st.Get("zcode/z_fail")
+	if got.Cursor != 1 || got.LastError != "" || got.UpdatedAt == "" {
+		t.Errorf("state after retry: %+v", got)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("staged transcript not cleaned after success: %v", err)
+	}
+}
+
+// A scanner failure (directory as transcript) fails the run before any
+// upload, keeping the cursor at 0 and recording last_error.
+func TestCmdCollectScannerErrorRecordsLastError(t *testing.T) {
+	c := newCaptureServer(t)
+	setupCollectConfig(t, c.srv.URL)
+
+	dir := t.TempDir() // os.Stat passes, scanning fails with an IO error
+	withStdin(t, `{"session_id":"z_scan","transcript_path":`+quoteJSON(dir)+`}`)
+	if err := cmdCollect([]string{"zcode", "--hook-json"}); err == nil {
+		t.Fatal("collect must fail on scanner error")
+	}
+	if len(c.bodys) != 0 {
+		t.Errorf("no ingest should have been attempted, got %d", len(c.bodys))
+	}
+	st, _ := config.LoadState()
+	if got := st.Get("zcode/z_scan"); got.Cursor != 0 || got.LastError == "" {
+		t.Errorf("state after scanner error: %+v", got)
+	}
+}
+
+// Task label priority: --task flag > RECALL_TASK_ID env > state.json value;
+// the resolved label is persisted so later runs without env keep it.
+func TestCmdCollectTaskPriority(t *testing.T) {
+	run := func(t *testing.T, args ...string) map[string]any {
+		t.Helper()
+		c := newCaptureServer(t)
+		setupCollectConfig(t, c.srv.URL)
+		tr := filepath.Join(t.TempDir(), "tr.jsonl")
+		os.WriteFile(tr, []byte(`{"type":"user","content":"tasked"}`+"\n"), 0o644)
+		withStdin(t, `{"session_id":"z_t","transcript_path":`+quoteJSON(tr)+`}`)
+		if err := cmdCollect(append([]string{"zcode", "--hook-json"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		return c.lastBody(t)
+	}
+
+	// Env only.
+	t.Setenv("RECALL_TASK_ID", "from-env")
+	body := run(t)
+	if body["task"] != "from-env" {
+		t.Errorf("env task: %v", body["task"])
+	}
+
+	// Flag beats env.
+	t.Setenv("RECALL_TASK_ID", "from-env")
+	body = run(t, "--task", "from-flag")
+	if body["task"] != "from-flag" {
+		t.Errorf("flag should beat env: %v", body["task"])
+	}
+
+	// State outlives env: first upload with env, second without.
+	home := t.TempDir()
+	t.Setenv("RECALL_HOME", home)
+	c := newCaptureServer(t)
+	setupCollectConfig(t, c.srv.URL)
+	tr := filepath.Join(t.TempDir(), "tr2.jsonl")
+	os.WriteFile(tr, []byte("{\"type\":\"user\",\"content\":\"one\"}\n{\"type\":\"assistant\",\"content\":\"two\"}\n"), 0o644)
+
+	t.Setenv("RECALL_TASK_ID", "sticky")
+	withStdin(t, `{"session_id":"z_st","transcript_path":`+quoteJSON(tr)+`}`)
+	if err := cmdCollect([]string{"zcode", "--hook-json"}); err != nil {
+		t.Fatal(err)
+	}
+
+	os.Unsetenv("RECALL_TASK_ID")
+	withStdin(t, `{"session_id":"z_st","transcript_path":`+quoteJSON(tr)+`}`)
+	if err := cmdCollect([]string{"zcode", "--hook-json", "--final"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := config.LoadState()
+	if got := st.Get("zcode/z_st"); got.Task != "sticky" {
+		t.Errorf("state task = %q, want sticky (no drift)", got.Task)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.bodys) != 2 {
+		t.Fatalf("expected 2 uploads, got %d", len(c.bodys))
+	}
+	var second map[string]any
+	json.Unmarshal(c.bodys[1], &second)
+	if second["task"] != "sticky" {
+		t.Errorf("second upload task = %v, want sticky", second["task"])
+	}
+}
+
+// Staged transcripts older than the retention window are GC'd; fresh ones
+// and directories are kept.
+func TestGCStaged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("RECALL_HOME", home)
+	dir := config.TmpDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "old.jsonl")
+	fresh := filepath.Join(dir, "fresh.jsonl")
+	sub := filepath.Join(dir, "sub")
+	os.WriteFile(old, []byte("{}\n"), 0o600)
+	os.WriteFile(fresh, []byte("{}\n"), 0o600)
+	os.MkdirAll(sub, 0o700)
+	past := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	gcStaged(dir, 7*24*time.Hour, time.Now())
+
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("expired staged file not removed: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("fresh staged file removed: %v", err)
+	}
+	if _, err := os.Stat(sub); err != nil {
+		t.Errorf("directory must not be removed: %v", err)
+	}
+}
+
+// hook-prep triggers the GC while staging a new transcript.
+func TestHookPrepTriggersGC(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("RECALL_HOME", home)
+	dir := config.TmpDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expired := filepath.Join(dir, "expired.jsonl")
+	os.WriteFile(expired, []byte("{}\n"), 0o600)
+	past := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(expired, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	src := filepath.Join(t.TempDir(), "transcript.jsonl")
+	os.WriteFile(src, []byte("{\"type\":\"user\",\"content\":\"one\"}\n"), 0o644)
+	in := `{"session_id":"z_gc","transcript_path":` + quoteJSON(src) + `}`
+	if err := hookPrep(strings.NewReader(in), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Errorf("expired staged file survived hook-prep: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("tmp dir should hold only the new staging copy: %v (%v)", entries, err)
+	}
 }

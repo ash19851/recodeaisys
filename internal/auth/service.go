@@ -32,7 +32,10 @@ var ErrUnauthorized = errors.New("unauthorized")
 
 type ctxKey int
 
-const userKey ctxKey = 0
+const (
+	userKey ctxKey = iota
+	readOnlyKey
+)
 
 // Service issues and verifies credentials against the store.
 type Service struct {
@@ -182,12 +185,22 @@ func (s *Service) SessionUser(r *http.Request) *store.User {
 }
 
 // RequireAuth authenticates via Bearer token or session cookie and injects
-// the user into the request context.
+// the user into the request context. Bearer tokens marked read-only also
+// set the read-only flag (see RequireWrite).
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var user *store.User
+		readOnly := false
 		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			user, _ = s.AuthenticateToken(strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")))
+			tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+			t, err := s.st.GetAPITokenByHash(HashToken(tok))
+			if err == nil {
+				if u, err := s.st.GetUserByID(t.UserID); err == nil {
+					user = u
+					readOnly = t.ReadOnly
+					_ = s.st.TouchAPIToken(t.ID) // best effort, throttled
+				}
+			}
 		}
 		if user == nil {
 			if c, err := r.Cookie(CookieName); err == nil {
@@ -200,7 +213,22 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, user)))
+		ctx := context.WithValue(r.Context(), userKey, user)
+		ctx = context.WithValue(ctx, readOnlyKey, readOnly)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// RequireWrite rejects read-only API tokens on mutating endpoints (leak
+// containment: a stolen read-only token cannot corrupt or drain data).
+// Session-cookie users and full tokens pass. Must be wrapped by RequireAuth.
+func (s *Service) RequireWrite(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v, _ := r.Context().Value(readOnlyKey).(bool); v {
+			http.Error(w, "forbidden: read-only token", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

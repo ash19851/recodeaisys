@@ -26,6 +26,7 @@ func cmdCollect(args []string) error {
 	sessionID := fs.String("session-id", "", "agent-native session id")
 	cwd := fs.String("cwd", "", "working directory to associate git state from")
 	transcriptPath := fs.String("transcript-path", "", "path to a transcript JSONL file (zcode)")
+	task := fs.String("task", "", "task label to tag the session with (default: $RECALL_TASK_ID, then the value stored in state.json)")
 	final := fs.Bool("final", false, "mark the session as final (SessionEnd/Stop hooks)")
 	hookJSON := fs.Bool("hook-json", false, "read agent hook payload (session_id, cwd, transcript_path) from stdin")
 	if err := parseReordered(fs, args[1:]); err != nil {
@@ -77,17 +78,31 @@ func cmdCollect(args []string) error {
 		workDir, _ = os.Getwd()
 	}
 
+	// Task label priority: --task flag > RECALL_TASK_ID env > state.json.
+	// The resolved value is persisted in state.json so later incremental
+	// uploads keep the tag even after the env var goes away (no drift).
+	taskLabel := firstNonEmpty(*task, os.Getenv("RECALL_TASK_ID"), st.Task)
+
 	res, err := collect.Run(context.Background(), collect.Deps{
 		Git:    gitlink.Detect,
 		Upload: func(ctx context.Context, body []byte) error { _, err := cl.Ingest(ctx, body); return err },
-	}, agent, *sessionID, files, workDir, *final && !st.FinalSent, st.Cursor, st.Head)
+	}, agent, *sessionID, files, workDir, taskLabel, *final && !st.FinalSent, st.Cursor, st.Head)
 	if err != nil {
+		// A failed run must not advance the cursor or delete staged zcode
+		// transcripts; record the failure in state.json so it stays visible
+		// until the next successful upload clears it.
+		st.LastError = err.Error()
+		state.Set(key, st)
+		if saveErr := state.Save(); saveErr != nil {
+			return fmt.Errorf("%w (also failed to save state: %v)", err, saveErr)
+		}
 		return err
 	}
 
 	newSt := config.SessionState{
 		Cursor:    res.Cursor,
 		Head:      firstNonEmpty(res.Head, st.Head),
+		Task:      taskLabel,
 		FinalSent: st.FinalSent || (*final && res.Uploaded),
 	}
 	if res.Uploaded {
@@ -158,6 +173,9 @@ func advanceState(p *collect.Payload) error {
 	}
 	if max > st.Cursor {
 		st.Cursor = max
+	}
+	if p.Task != "" {
+		st.Task = p.Task // empty does not overwrite: no tag churn on untagged resends
 	}
 	if p.HeadCommit != "" {
 		st.Head = p.HeadCommit
@@ -262,6 +280,7 @@ func hookPrep(in io.Reader, out io.Writer) error {
 		passthrough()
 		return nil
 	}
+	gcStaged(config.TmpDir(), stagedRetention, time.Now())
 	dst, err := os.CreateTemp(config.TmpDir(), filepath.Base(hp.TranscriptPath)+".*")
 	if err != nil {
 		passthrough()
@@ -303,6 +322,33 @@ func cleanupStaged(files []string) {
 	for _, f := range files {
 		if strings.HasPrefix(f, dir+string(os.PathSeparator)) {
 			_ = os.Remove(f)
+		}
+	}
+}
+
+// stagedRetention is how long hook-prep copies are kept before GC: uploads
+// can fail for days (server down), and the staged copy is the only surviving
+// transcript once the agent deletes its temp file.
+const stagedRetention = 7 * 24 * time.Hour
+
+// gcStaged deletes staged transcript copies whose mtime is older than keep.
+// Best effort: it must never break the hook, so all errors are ignored.
+func gcStaged(dir string, keep time.Duration, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-keep)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
 }

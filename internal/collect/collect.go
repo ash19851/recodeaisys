@@ -41,6 +41,7 @@ type Payload struct {
 	ExternalSessionID string    `json:"external_session_id"`
 	Title             string    `json:"title,omitempty"`
 	Cwd               string    `json:"cwd,omitempty"`
+	Task              string    `json:"task,omitempty"`
 	StartedAt         string    `json:"started_at,omitempty"`
 	Final             bool      `json:"final,omitempty"`
 	RepoURL           string    `json:"repo_url,omitempty"`
@@ -68,8 +69,11 @@ const titleMaxRunes = 80
 // Run uploads the incremental delta of the transcript files for one session:
 // messages with seq > cursor, plus new git commits since lastHead. On success
 // it returns the new cursor (total line count) and the detected HEAD.
-func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, cwd string, final bool, cursor int64, lastHead string) (*Result, error) {
-	msgs, total := ReadMessages(files)
+func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, cwd, task string, final bool, cursor int64, lastHead string) (*Result, error) {
+	msgs, total, err := ReadMessages(files)
+	if err != nil {
+		return nil, err
+	}
 	var newMsgs []Message
 	for _, m := range msgs {
 		if m.Seq > cursor {
@@ -80,6 +84,8 @@ func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, c
 	g := gitlink.Result{}
 	if d.Git != nil && cwd != "" {
 		g = d.Git(cwd, lastHead)
+		// Upload only the normalized form, whatever the detector returned.
+		g.RepoURL = gitlink.NormalizeRepoURL(g.RepoURL)
 	}
 
 	if len(newMsgs) == 0 && len(g.NewCommits) == 0 && !final {
@@ -90,6 +96,7 @@ func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, c
 		Agent:             agent,
 		ExternalSessionID: sessionID,
 		Final:             final,
+		Task:              task,
 		Messages:          newMsgs,
 	}
 	if cwd != "" {
@@ -126,13 +133,19 @@ func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, c
 // ReadMessages reads all files in order and assigns seq = 1-based global line
 // number across the concatenated stream, so replays are idempotent. Lines
 // that are not recognizable messages still consume their seq slot.
-func ReadMessages(files []string) ([]Message, int64) {
+//
+// Any read failure — an unreadable file, an IO error, or a line over the
+// 16MB scanner cap (huge tool results) — aborts with an error. A silently
+// truncated read would advance the cursor on a partial transcript and lose
+// everything after the failing line, so callers must treat the whole run as
+// failed.
+func ReadMessages(files []string) ([]Message, int64, error) {
 	var msgs []Message
 	lineNo := int64(0)
 	for _, path := range files {
 		f, err := os.Open(path)
 		if err != nil {
-			continue // unreadable file: keep going with the rest
+			return nil, 0, fmt.Errorf("read %s: %w", path, err)
 		}
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -147,9 +160,13 @@ func ReadMessages(files []string) ([]Message, int64) {
 				msgs = append(msgs, m)
 			}
 		}
+		if err := sc.Err(); err != nil {
+			f.Close()
+			return nil, 0, fmt.Errorf("read %s: %w", path, err)
+		}
 		f.Close()
 	}
-	return msgs, lineNo
+	return msgs, lineNo, nil
 }
 
 var roleFromType = map[string]string{

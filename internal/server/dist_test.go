@@ -85,6 +85,40 @@ func TestDownloadBinary(t *testing.T) {
 	}
 }
 
+// The r.Host fallback is requester-controlled and goes through the same
+// validation as the proxy-derived value: quotes/whitespace never reach the
+// generated shell script.
+func TestRequestBaseHostValidation(t *testing.T) {
+	mk := func(host, fwded string) *http.Request {
+		r, _ := http.NewRequest(http.MethodGet, "http://example.com/install.sh", nil)
+		r.Host = host
+		if fwded != "" {
+			r.Header.Set("X-Forwarded-Host", fwded)
+		}
+		return r
+	}
+	if base := requestBase(mk("recall.example.com", "")); base != "http://recall.example.com" {
+		t.Errorf("plain host: %q", base)
+	}
+	// Unusable forwarded host falls back to a validated r.Host.
+	if base := requestBase(mk("good.example.com", "bad'host")); base != "http://good.example.com" {
+		t.Errorf("bad forwarded host fallback: %q", base)
+	}
+	// Host itself unusable: no quotes/whitespace anywhere in the result.
+	if base := requestBase(mk("evil'host", "")); strings.ContainsAny(base, "'\" \t\r\n") {
+		t.Errorf("unvalidated host leaked into base: %q", base)
+	}
+	if base := requestBase(mk("evil host", "")); strings.ContainsAny(base, "'\" \t\r\n") {
+		t.Errorf("space host leaked into base: %q", base)
+	}
+	// Non-http(s) forwarded proto is rejected too.
+	r, _ := http.NewRequest(http.MethodGet, "http://example.com/install.sh", nil)
+	r.Header.Set("X-Forwarded-Proto", "javascript'")
+	if base := requestBase(r); strings.ContainsAny(base, "'\" \t\r\n") {
+		t.Errorf("bad proto leaked into base: %q", base)
+	}
+}
+
 func TestInstallScriptBashSyntax(t *testing.T) {
 	if _, err := lookPath("bash"); err != nil {
 		t.Skip("bash not available")

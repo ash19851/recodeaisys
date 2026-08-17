@@ -16,16 +16,24 @@ type User struct {
 }
 
 // CreateUser inserts a new user. Returns ErrConflict if the username is taken.
+// Uniqueness is detected via the upsert's RowsAffected (0 = conflict), not by
+// matching driver error strings, so driver upgrades cannot break it.
 func (s *Store) CreateUser(username, passwordBcrypt string, isAdmin bool) (*User, error) {
 	now := nowRFC3339()
 	res, err := s.db.Exec(
-		`INSERT INTO users(username, password_bcrypt, is_admin, created_at) VALUES(?, ?, ?, ?)`,
+		`INSERT INTO users(username, password_bcrypt, is_admin, created_at)
+		 VALUES(?, ?, ?, ?)
+		 ON CONFLICT(username) DO NOTHING`,
 		username, passwordBcrypt, isAdmin, now)
-	if isUniqueViolation(err) {
-		return nil, ErrConflict
-	}
 	if err != nil {
 		return nil, fmt.Errorf("create user: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrConflict
 	}
 	id, err := res.LastInsertId()
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,6 +42,11 @@ func Open(path string) (*Store, error) {
 
 // Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
+
+// Ping verifies database connectivity with a trivial query.
+func (s *Store) Ping() error {
+	return s.db.Ping()
+}
 
 var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS meta (
@@ -119,10 +125,53 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_git_links_commit ON git_links(commit_hash)`,
 }
 
+// schemaVersion is the current schema revision. Bump it when adding a
+// migration below.
+const schemaVersion = 3
+
+// migrations holds the incremental DDL moving a database from version n-1
+// to n. Version 1 is the baseline created by schemaStatements above and is
+// also what a pre-versioning database is assumed to be at (its tables match
+// the baseline; CREATE IF NOT EXISTS re-runs are no-ops).
+var migrations = map[int][]string{
+	2: {
+		`ALTER TABLE sessions ADD COLUMN task TEXT NOT NULL DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user_task ON sessions(user_id, task)`,
+	},
+	3: {
+		`ALTER TABLE api_tokens ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0`,
+	},
+}
+
 func (s *Store) migrate() error {
 	for _, stmt := range schemaStatements {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	// A database with no recorded version is at the baseline (version 1):
+	// either freshly created above or a pre-versioning legacy database.
+	current := 1
+	if v, err := s.GetMeta("schema_version"); err != nil {
+		return fmt.Errorf("migrate: read schema_version: %w", err)
+	} else if v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return fmt.Errorf("migrate: invalid schema_version %q", v)
+		}
+		current = n
+	}
+	if current > schemaVersion {
+		return fmt.Errorf("migrate: database schema version %d is newer than this binary (%d)", current, schemaVersion)
+	}
+	for v := current + 1; v <= schemaVersion; v++ {
+		for _, stmt := range migrations[v] {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return fmt.Errorf("migrate to v%d: %w", v, err)
+			}
+		}
+		if err := s.SetMeta("schema_version", strconv.Itoa(v)); err != nil {
+			return fmt.Errorf("migrate: record schema_version %d: %w", v, err)
 		}
 	}
 	return nil
@@ -168,10 +217,6 @@ func normTime(v string, def string) string {
 		return n
 	}
 	return def
-}
-
-func isUniqueViolation(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
 func nullStr(p *string) any {

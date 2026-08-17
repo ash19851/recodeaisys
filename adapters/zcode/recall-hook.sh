@@ -14,12 +14,29 @@
 
 set -u
 
-RECALL="${RECALL_BIN:-recall}"
-
-command -v "$RECALL" >/dev/null 2>&1 || exit 0
+# Locate the recall binary: PATH first, then the install location fallback
+# (GUI-launched agents often miss the login shell's PATH). RECALL_BIN stays
+# the explicit override and is never silently substituted.
+if [ -n "${RECALL_BIN:-}" ]; then
+  RECALL="$RECALL_BIN"
+  command -v "$RECALL" >/dev/null 2>&1 || exit 0
+elif command -v recall >/dev/null 2>&1; then
+  RECALL=recall
+elif [ -x "${HOME:-}/.local/bin/recall" ]; then
+  RECALL="${HOME:-}/.local/bin/recall"
+else
+  exit 0
+fi
 
 input=$(cat)
 [ -n "$input" ] || exit 0
+
+# Surface pending upload failures once (best-effort grep of state.json;
+# never blocks the upload). recall doctor shows details.
+state_file="${RECALL_HOME:-$HOME/.recall}/state.json"
+if grep -q '"last_error": *"[^"]' "$state_file" 2>/dev/null; then
+  echo "recall: 上次上传存在失败记录，数据可能缺失——运行 recall doctor 查看" >&2
+fi
 
 # Stage the transcript NOW, while the hook is still alive and the temp file
 # still exists. On any failure fall back to the original payload (the

@@ -34,12 +34,31 @@ func requestBase(r *http.Request) string {
 	if host == "" {
 		host = r.Host
 	}
-	base := proto + "://" + host
-	// Defense against header injection into the generated shell script.
-	if strings.ContainsAny(base, "'\" \t\r\n") {
-		return "http://" + r.Host
+	// Defense against header injection into the generated shell script:
+	// both the proxy-derived value and the r.Host fallback go through the
+	// same validation — Host is requester-controlled too.
+	if unsafeBaseInput(proto, host) {
+		proto, host = "http", sanitizeFallbackHost(r.Host)
 	}
-	return base
+	return proto + "://" + host
+}
+
+// unsafeBaseInput reports whether the proto or host would let quotes or
+// whitespace break out of the single-quoted shell strings in InstallScript.
+func unsafeBaseInput(proto, host string) bool {
+	if proto != "http" && proto != "https" {
+		return true
+	}
+	return strings.ContainsAny(host, "'\" \t\r\n")
+}
+
+// sanitizeFallbackHost returns the default Host for the error page, or ""
+// when the requester-controlled Host itself is unusable.
+func sanitizeFallbackHost(host string) string {
+	if strings.ContainsAny(host, "'\" \t\r\n") {
+		return ""
+	}
+	return host
 }
 
 func (s *Server) handleInstallSh(w http.ResponseWriter, r *http.Request) {

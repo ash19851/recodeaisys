@@ -17,7 +17,10 @@ const zcodeFixture = "testdata/zcode/transcript.jsonl"
 func strPtr(v string) *string { return &v }
 
 func TestParseKimiFixture(t *testing.T) {
-	msgs, total := ReadMessages([]string{kimiFixture})
+	msgs, total, err := ReadMessages([]string{kimiFixture})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if total != 6 {
 		t.Fatalf("total lines = %d, want 6", total)
 	}
@@ -55,7 +58,10 @@ func TestParseKimiFixture(t *testing.T) {
 }
 
 func TestParseZcodeFixture(t *testing.T) {
-	msgs, total := ReadMessages([]string{zcodeFixture})
+	msgs, total, err := ReadMessages([]string{zcodeFixture})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if total != 6 || len(msgs) != 6 {
 		t.Fatalf("total=%d msgs=%d, want 6/6", total, len(msgs))
 	}
@@ -116,7 +122,7 @@ func TestRunIncrementalAndIdempotent(t *testing.T) {
 	}
 
 	// First run: everything is new.
-	res, err := Run(context.Background(), deps, "kimi-code", "s1", []string{kimiFixture}, "/w", false, 0, "h1")
+	res, err := Run(context.Background(), deps, "kimi-code", "s1", []string{kimiFixture}, "/w", "", false, 0, "h1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +142,7 @@ func TestRunIncrementalAndIdempotent(t *testing.T) {
 	if p.StartedAt != "2026-01-01T08:00:00+08:00" {
 		t.Errorf("started_at = %q", p.StartedAt)
 	}
-	if p.RepoURL != "git@x:u/r.git" || p.HeadCommit != "h2" {
+	if p.RepoURL != "x/u/r" || p.HeadCommit != "h2" {
 		t.Errorf("git fields: %+v", p)
 	}
 	if len(p.NewCommits) != 2 || p.NewCommits[0].CommitHash != "c1" || p.NewCommits[1].CommitHash != "h2" {
@@ -151,7 +157,7 @@ func TestRunIncrementalAndIdempotent(t *testing.T) {
 	noGit.Git = func(cwd, lastHead string) gitlink.Result {
 		return gitlink.Result{RepoURL: "git@x:u/r.git", HeadCommit: "h2"}
 	}
-	res, err = Run(context.Background(), noGit, "kimi-code", "s1", []string{kimiFixture}, "/w", false, 6, "h2")
+	res, err = Run(context.Background(), noGit, "kimi-code", "s1", []string{kimiFixture}, "/w", "", false, 6, "h2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +166,7 @@ func TestRunIncrementalAndIdempotent(t *testing.T) {
 	}
 
 	// Final flag forces one last upload even with nothing new.
-	res, err = Run(context.Background(), noGit, "kimi-code", "s1", []string{kimiFixture}, "/w", true, 6, "h2")
+	res, err = Run(context.Background(), noGit, "kimi-code", "s1", []string{kimiFixture}, "/w", "", true, 6, "h2")
 	if err != nil || !res.Uploaded || res.Messages != 0 {
 		t.Fatalf("final run: %+v err=%v", res, err)
 	}
@@ -182,9 +188,9 @@ func TestRunAppendGrowsDelta(t *testing.T) {
 		uploaded = append(uploaded, p.Messages)
 		return nil
 	}}
-	Run(context.Background(), deps, "zcode", "z1", []string{f}, "", false, 0, "")
+	Run(context.Background(), deps, "zcode", "z1", []string{f}, "", "", false, 0, "")
 	os.WriteFile(f, []byte("{\"type\":\"user\",\"content\":\"one\"}\n{\"type\":\"assistant\",\"content\":\"two\"}\n"), 0o644)
-	res, err := Run(context.Background(), deps, "zcode", "z1", []string{f}, "", false, 1, "")
+	res, err := Run(context.Background(), deps, "zcode", "z1", []string{f}, "", "", false, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +199,57 @@ func TestRunAppendGrowsDelta(t *testing.T) {
 	}
 	if len(uploaded) != 2 || len(uploaded[1]) != 1 || uploaded[1][0].Seq != 2 || uploaded[1][0].Content != "two" {
 		t.Fatalf("uploaded deltas wrong: %+v", uploaded)
+	}
+}
+
+// A line over the scanner's 16MB cap (huge tool results, base64 dumps) must
+// surface as an error, not a silently truncated transcript.
+func TestReadMessagesOverlongLineFails(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "wire.jsonl")
+	var b strings.Builder
+	b.WriteString(`{"type":"user","content":"`)
+	b.WriteString(strings.Repeat("a", 17*1024*1024))
+	b.WriteString(`"}` + "\n")
+	b.WriteString(`{"type":"assistant","content":"tail"}` + "\n")
+	if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, total, err := ReadMessages([]string{f})
+	if err == nil {
+		t.Fatalf("overlong line must fail, got msgs=%d total=%d", len(msgs), total)
+	}
+	if !strings.Contains(err.Error(), f) {
+		t.Errorf("error should name the file: %v", err)
+	}
+}
+
+// IO errors while reading (e.g. a path that is a directory) must fail the
+// whole read instead of being skipped.
+func TestReadMessagesUnreadableFileFails(t *testing.T) {
+	dir := t.TempDir()
+	if _, total, err := ReadMessages([]string{dir}); err == nil {
+		t.Fatalf("unreadable file must fail, got total=%d", total)
+	}
+	if _, _, err := ReadMessages([]string{filepath.Join(dir, "missing.jsonl")}); err == nil {
+		t.Error("missing file must fail")
+	}
+}
+
+func TestRunScannerErrorAbortsUpload(t *testing.T) {
+	uploaded := false
+	deps := Deps{Upload: func(ctx context.Context, body []byte) error {
+		uploaded = true
+		return nil
+	}}
+	// A directory path: os.Stat-level zcode checks pass, but scanning it
+	// fails with an IO error, which Run must treat as a failed run.
+	if _, err := Run(context.Background(), deps, "zcode", "z1", []string{t.TempDir()}, "", "", false, 0, ""); err == nil {
+		t.Fatal("Run must fail on scanner error")
+	}
+	if uploaded {
+		t.Error("upload must not run when reading fails")
 	}
 }
 

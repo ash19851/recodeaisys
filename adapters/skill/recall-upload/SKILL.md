@@ -55,6 +55,29 @@ recall 按会话增量合并，重复内容不会重复入库。
   工具调用与结果也一并入库；`cwd` 给定时服务端会自动关联
   该目录的 git repo 与新 commit。
 
+## 任务标签（RECALL_TASK_ID）
+
+一个逻辑任务常横跨多个会话（换 agent 接力、subagent、resume、跨机器）。
+打上同一任务标签后，这些会话在服务端归为一组，可按标签过滤、
+在详情页看到"同任务的其他会话"。
+
+机制是**环境变量继承**：你（用户）在 shell 里 export 后启动的所有
+agent/hook/子进程自动带上同一标签，agent 之间无需互相认识：
+
+```bash
+export RECALL_TASK_ID="payment-refactor-0817"
+# 之后启动的所有 agent 会话都会带上这个标签，直到 unset 或换新值
+```
+
+- `recall collect` / `recall ingest` 会自动读取该变量并随上报携带
+  （也可用 `--task` 显式指定，优先级 `--task` > 环境变量 > 已存值）。
+- 首次上报后标签记录在 `~/.recall/state.json`，后续增量上报即使
+  环境变量不在了也保持原标签，不会漂移。
+- 上面的 ingest JSON 手工组装路径同样支持：加 `"task": "..."` 字段，
+  或依赖环境变量由 `recall ingest` 自动附加。
+- 换任务时 `unset RECALL_TASK_ID` 或 export 新值再启动新会话即可；
+  已结束的会话标签不变。
+
 ## 失败约束
 
 - 上传失败时**最多重试一次**；仍失败则放弃并继续原任务，

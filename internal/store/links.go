@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"recordaisys/internal/gitlink"
 )
 
 // GitLink associates a session with a repo commit.
@@ -18,8 +20,11 @@ type GitLink struct {
 }
 
 // AddGitLink inserts a link unless an identical (session, repo, commit)
-// already exists. It returns the stored link and whether it was newly created.
+// already exists. The repo URL is normalized before storing (see
+// gitlink.NormalizeRepoURL), so differently-spelled duplicates fold onto one
+// row. It returns the stored link and whether it was newly created.
 func (s *Store) AddGitLink(sessionID int64, repoURL, commitHash string, note *string, createdBy string) (*GitLink, bool, error) {
+	repoURL = gitlink.NormalizeRepoURL(repoURL)
 	res, err := s.db.Exec(
 		`INSERT INTO git_links(session_id, repo_url, commit_hash, note, created_by, created_at)
 		 VALUES(?, ?, ?, ?, ?, ?)

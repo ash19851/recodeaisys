@@ -2,14 +2,19 @@
 package main
 
 import (
-	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/term"
 
 	"recordaisys/internal/auth"
 	"recordaisys/internal/server"
@@ -21,10 +26,19 @@ const usageText = `usage: recall <command> [flags]
 commands:
   serve                          start the HTTP server
   user add <name> [--admin]      create a user (server-local management)
+                                 (--password flag may leak into shell
+                                  history; prefer the masked prompt)
   token create --user <name>     generate an API token for a user
-  search --repo R [--commit C] [--agent A] [--q PHRASE] [--json]
-                                 search sessions (repo/commit/agent/full-text)
-  get <session-id> [--json]      print the full transcript of a session
+  search --repo R [--commit C] [--agent A] [--task T] [--q PHRASE] [--sort K] [--order D] [--limit N] [--offset N] [--json]
+                                 search sessions (repo/commit/agent/task/full-text)
+                                 sort: updated_at (default) | started_at; order: desc | asc
+                                 hits show per-session match snippets (#seq + excerpt)
+  projects [--json]             list repo-grouped projects (session count, last activity)
+  context --commit C [--repo R] [--json]
+                                 export compact markdown of all sessions
+                                 linked to commit C (paste into agent prompts)
+  get <session-id> [--role user,assistant] [--no-tools] [--json]
+                                 print the full transcript of a session
   link <session-id> <repo> <commit> [--note N]
                                  add a manual git association
   collect <agent> [--session-id S] [--cwd D] [--transcript-path P] [--final]
@@ -35,7 +49,12 @@ commands:
   install [--server URL] [--token T] [--yes]
                                  one-command setup: config + agent hooks/plugins
   uninstall [--purge]            remove agent wiring precisely (keep the rest)
-  doctor                         health check (config/server/token/agents/PATH)
+  doctor                       health check (config/server/token/agents/PATH)
+  status [--json]              local overview: wired agents + upload progress
+  prune --before DATE          delete sessions not updated since DATE (RFC3339)
+  backup [--db PATH] [--out PATH]
+                                 WAL-safe snapshot via VACUUM INTO (direct DB)
+  completion bash|zsh          emit a shell completion script
 
 CLI config: ~/.recall/config.toml (server, token); state: ~/.recall/state.json
 `
@@ -55,6 +74,10 @@ func main() {
 		err = cmdToken(os.Args[2:])
 	case "search":
 		err = cmdSearch(os.Args[2:])
+	case "projects":
+		err = cmdProjects(os.Args[2:])
+	case "context":
+		err = cmdContext(os.Args[2:])
 	case "get":
 		err = cmdGet(os.Args[2:])
 	case "link":
@@ -71,6 +94,14 @@ func main() {
 		err = cmdUninstall(os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(os.Args[2:])
+	case "status":
+		err = cmdStatus(os.Args[2:])
+	case "prune":
+		err = cmdPrune(os.Args[2:])
+	case "backup":
+		err = cmdBackup(os.Args[2:])
+	case "completion":
+		err = cmdCompletion(os.Args[2:])
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	default:
@@ -104,9 +135,35 @@ func cmdServe(args []string) error {
 		Addr:              *addr,
 		Handler:           server.New(st, au).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// No ReadTimeout on purpose: a 32MB ingest body legitimately takes
+		// minutes on slow uplinks and must not be killed mid-read. The
+		// combination below still stops slowloris-style stalls once the
+		// headers (and body) have been consumed.
+		IdleTimeout:  120 * time.Second,
+		WriteTimeout: 10 * time.Minute,
 	}
+	// Graceful shutdown: finish in-flight ingests before exiting, so
+	// docker stop / SIGTERM does not truncate an upload into a "succeeded"
+	// from the client's perspective.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
 	log.Printf("recall listening on %s (db %s)", *addr, *dbPath)
-	return srv.ListenAndServe()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	return nil
 }
 
 func cmdUser(args []string) error {
@@ -116,7 +173,7 @@ func cmdUser(args []string) error {
 	fs := flag.NewFlagSet("user add", flag.ContinueOnError)
 	dbPath := fs.String("db", "recall.db", "SQLite database path")
 	admin := fs.Bool("admin", false, "make the user an admin")
-	password := fs.String("password", "", "password (prompted if omitted)")
+	password := fs.String("password", "", "password (masked prompt if omitted; note: a flag value can linger in shell history)")
 	if err := parseReordered(fs, args[1:]); err != nil {
 		return err
 	}
@@ -157,12 +214,13 @@ func cmdUser(args []string) error {
 
 func cmdToken(args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return fmt.Errorf("usage: recall token create --user <name> [--name LABEL] [--db PATH]")
+		return fmt.Errorf("usage: recall token create --user <name> [--name LABEL] [--read-only] [--db PATH]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	dbPath := fs.String("db", "recall.db", "SQLite database path")
 	user := fs.String("user", "", "username to issue the token for")
 	name := fs.String("name", "default", "token label")
+	readOnly := fs.Bool("read-only", false, "query-only token: cannot ingest, link, prune or manage")
 	if err := parseReordered(fs, args[1:]); err != nil {
 		return err
 	}
@@ -182,10 +240,10 @@ func cmdToken(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := st.CreateAPIToken(u.ID, *name, hash); err != nil {
+	if _, err := st.CreateAPITokenFlag(u.ID, *name, hash, *readOnly); err != nil {
 		return err
 	}
-	fmt.Printf("token for %q (name=%s):\n%s\n", u.Username, *name, token)
+	fmt.Printf("token for %q (name=%s read-only=%v):\n%s\n", u.Username, *name, *readOnly, token)
 	fmt.Println("store it now: only the hash is saved on the server")
 	return nil
 }
@@ -220,10 +278,10 @@ func parseReordered(fs *flag.FlagSet, args []string) error {
 
 func promptPassword() (string, error) {
 	fmt.Print("password: ")
-	r := bufio.NewReader(os.Stdin)
-	line, err := r.ReadString('\n')
-	if err != nil && line == "" {
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Println()
+	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(line), nil
+	return strings.TrimSpace(string(b)), nil
 }

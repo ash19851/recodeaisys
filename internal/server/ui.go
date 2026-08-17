@@ -15,6 +15,7 @@ func (s *Server) mountUI() {
 	s.mux.HandleFunc("GET /session", s.page("session.html"))
 	s.mux.HandleFunc("GET /tokens", s.page("tokens.html"))
 	s.mux.HandleFunc("GET /users", s.page("users.html"))
+	s.mux.HandleFunc("GET /projects", s.page("projects.html"))
 	s.mux.HandleFunc("GET /app.js", s.asset("app.js"))
 	s.mux.HandleFunc("GET /style.css", s.asset("style.css"))
 }

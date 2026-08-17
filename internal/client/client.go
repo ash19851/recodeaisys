@@ -100,6 +100,31 @@ func (c *Client) SearchSessions(ctx context.Context, query url.Values) ([]byte, 
 	return c.do(ctx, http.MethodGet, "/api/v1/sessions", query, nil)
 }
 
+// Project is one row of the projects listing.
+type Project struct {
+	RepoURL      string `json:"repo_url"`
+	SessionCount int    `json:"session_count"`
+	LastActivity string `json:"last_activity"`
+}
+
+// ProjectsResponse is the payload of GET /api/v1/projects.
+type ProjectsResponse struct {
+	Projects []Project `json:"projects"`
+}
+
+// Projects calls GET /api/v1/projects.
+func (c *Client) Projects(ctx context.Context) (*ProjectsResponse, error) {
+	raw, err := c.do(ctx, http.MethodGet, "/api/v1/projects", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res ProjectsResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 // GetSession calls GET /api/v1/sessions/{id} and returns the raw JSON body.
 func (c *Client) GetSession(ctx context.Context, id int64) ([]byte, error) {
 	return c.do(ctx, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%d", id), nil, nil)
@@ -124,19 +149,34 @@ func (c *Client) Ingest(ctx context.Context, body []byte) ([]byte, error) {
 	return c.do(ctx, http.MethodPost, "/api/v1/ingest", nil, body)
 }
 
+// Prune posts a prune request {before} and returns the response body.
+func (c *Client) Prune(ctx context.Context, body []byte) ([]byte, error) {
+	return c.do(ctx, http.MethodPost, "/api/v1/prune", nil, body)
+}
+
 // ---- response shapes used by the CLI renderers ----
+
+// Snippet is one FTS match excerpt, with \x01/\x02 marking the hit.
+type Snippet struct {
+	Seq  int64  `json:"seq"`
+	Text string `json:"text"`
+}
 
 // SessionSummary is one row of the session list.
 type SessionSummary struct {
-	ID                int64  `json:"id"`
-	Agent             string `json:"agent"`
-	ExternalSessionID string `json:"external_session_id"`
-	Title             string `json:"title"`
-	Cwd               string `json:"cwd"`
-	RepoURL           string `json:"repo_url"`
+	ID                int64     `json:"id"`
+	Agent             string    `json:"agent"`
+	ExternalSessionID string    `json:"external_session_id"`
+	Title             string    `json:"title"`
+	Cwd               string    `json:"cwd"`
+	RepoURL           string    `json:"repo_url"`
+	Task              string    `json:"task"`
 	StartedAt         string `json:"started_at"`
 	UpdatedAt         string `json:"updated_at"`
 	IsFinal           bool   `json:"is_final"`
+	MessageCount      int64  `json:"message_count"`
+	LatestCommit      string `json:"latest_commit"`
+	Snippets          []Snippet `json:"snippets"`
 }
 
 // ListResponse is the payload of GET /api/v1/sessions.

@@ -14,6 +14,7 @@ import (
 
 	"recordaisys/internal/agents"
 	"recordaisys/internal/client"
+	"recordaisys/internal/collect"
 	"recordaisys/internal/config"
 )
 
@@ -247,9 +248,61 @@ func runDoctor(w io.Writer) int {
 				}
 			}
 			fmt.Fprintf(w, "  %-40s cursor=%-6d 最后上传: %s\n", k, st.Cursor, when)
+
+			// Recorded upload failure (item 30, doctor half): data is
+			// missing server-side until a retry succeeds → FAIL.
+			if st.LastError != "" {
+				level("FAIL", fmt.Sprintf("上传失败待重试: %s（%s）", k, st.LastError))
+			}
+			// Cursor drift (item 7): the local transcript shrank below the
+			// uploaded cursor — the agent rewrote/compacted its history, so
+			// incremental uploads are desynced. Only kimi-code keeps a
+			// locally addressable transcript; missing files (zcode staged
+			// copies are deleted after upload, opencode storage is not read
+			// by the CLI) are not drift.
+			if agent, sessionID, ok := splitStateKey(k); ok && agent == "kimi-code" && st.Cursor > 0 {
+				if files, err := collect.FindKimiSessionFiles(kimiSessionsRoot(), sessionID); err == nil {
+					if local := countTranscriptLines(files); local < int(st.Cursor) {
+						level("WARN", fmt.Sprintf(
+							"游标漂移: %s 本地 %d 行 < 已上传 cursor %d（agent 可能重写/压缩了历史，增量上传已错位）",
+							k, local, st.Cursor))
+					}
+				}
+			}
 		}
 	}
 	return fails
+}
+
+// splitStateKey splits "agent/external_session_id" on the first slash.
+func splitStateKey(key string) (agent, sessionID string, ok bool) {
+	agent, sessionID, ok = strings.Cut(key, "/")
+	return agent, sessionID, ok && agent != "" && sessionID != ""
+}
+
+// countTranscriptLines counts lines the way ReadMessages numbers them (the
+// scan loop, including a final unterminated line) without parsing or a
+// per-line size cap, so doctor never trips over huge tool results.
+func countTranscriptLines(files []string) int {
+	total := 0
+	for _, path := range files {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		r := bufio.NewReader(f)
+		for {
+			s, err := r.ReadString('\n')
+			if len(s) > 0 {
+				total++
+			}
+			if err != nil {
+				break
+			}
+		}
+		f.Close()
+	}
+	return total
 }
 
 func checkFile(w io.Writer, fails *int, path, agent string) {

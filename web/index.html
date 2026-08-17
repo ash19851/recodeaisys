@@ -22,10 +22,19 @@
         <option value="zcode"></option>
         <option value="manual"></option>
       </datalist>
+      <input name="task" placeholder="任务标签" class="mid">
       <input name="repo" placeholder="repo url" class="mid">
       <input name="commit" placeholder="commit 前缀" class="short">
       <input name="from" type="datetime-local" class="mid" title="更新时间起">
       <input name="to" type="datetime-local" class="mid" title="更新时间止">
+      <select name="sort" class="short" title="排序字段">
+        <option value="">按更新时间</option>
+        <option value="started_at">按开始时间</option>
+      </select>
+      <select name="order" class="short" title="排序方向">
+        <option value="">倒序</option>
+        <option value="asc">正序</option>
+      </select>
     </div>
   </form>
   <div id="results"></div>

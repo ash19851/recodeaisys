@@ -11,6 +11,12 @@ services:
       - ./data:/data         # SQLite 数据，直接在飞牛文件管理中可见、可备份
       - /etc/localtime:/etc/localtime:ro
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
   # —— 公网访问（可选）：取消注释，并把 Caddyfile 里的域名换成自己的 ——
   # 前提：你有域名解析到家里公网 IP，且路由器把 80/443 转发到这台 NAS。

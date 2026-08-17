@@ -4,7 +4,12 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"log"
+	"net"
 	"net/http"
+	"runtime/debug"
+	"sync"
+	"time"
 
 	"recordaisys/internal/auth"
 	"recordaisys/internal/store"
@@ -12,14 +17,15 @@ import (
 
 // Server wires the HTTP routes to the store.
 type Server struct {
-	st  *store.Store
-	au  *auth.Service
-	mux *http.ServeMux
+	st     *store.Store
+	au     *auth.Service
+	mux    *http.ServeMux
+	login  *loginLimiter
 }
 
 // New builds the server and registers all routes.
 func New(st *store.Store, au *auth.Service) *Server {
-	s := &Server{st: st, au: au, mux: http.NewServeMux()}
+	s := &Server{st: st, au: au, mux: http.NewServeMux(), login: newLoginLimiter(10, time.Minute)}
 	s.routes()
 	return s
 }
@@ -29,28 +35,95 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/auth/login", s.handleLogin)
 	m.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	m.Handle("GET /api/auth/me", s.au.RequireAuth(http.HandlerFunc(s.handleMe)))
-	m.Handle("POST /api/v1/ingest", s.au.RequireAuth(http.HandlerFunc(s.handleIngest)))
+	// Read-only tokens may query (GET) but never write: mutating endpoints
+	// are additionally wrapped in RequireWrite.
+	m.Handle("POST /api/v1/ingest", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleIngest))))
 	m.Handle("GET /api/v1/sessions", s.au.RequireAuth(http.HandlerFunc(s.handleListSessions)))
+	m.Handle("GET /api/v1/projects", s.au.RequireAuth(http.HandlerFunc(s.handleListProjects)))
 	m.Handle("GET /api/v1/sessions/{id}", s.au.RequireAuth(http.HandlerFunc(s.handleGetSession)))
-	m.Handle("POST /api/v1/sessions/{id}/links", s.au.RequireAuth(http.HandlerFunc(s.handleCreateLink)))
-	m.Handle("DELETE /api/v1/links/{id}", s.au.RequireAuth(http.HandlerFunc(s.handleDeleteLink)))
+	m.Handle("GET /api/v1/sessions/{id}/links", s.au.RequireAuth(http.HandlerFunc(s.handleListLinks)))
+	m.Handle("POST /api/v1/sessions/{id}/links", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleCreateLink))))
+	m.Handle("DELETE /api/v1/links/{id}", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleDeleteLink))))
+	m.Handle("DELETE /api/v1/sessions/{id}", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleDeleteSession))))
+	m.Handle("POST /api/v1/prune", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handlePrune))))
 	m.Handle("POST /api/v1/users", s.au.RequireAuth(s.au.RequireAdmin(http.HandlerFunc(s.handleCreateUser))))
 	m.Handle("GET /api/v1/users", s.au.RequireAuth(s.au.RequireAdmin(http.HandlerFunc(s.handleListUsers))))
-	m.Handle("POST /api/v1/tokens", s.au.RequireAuth(http.HandlerFunc(s.handleCreateToken)))
+	m.Handle("POST /api/v1/tokens", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleCreateToken))))
 	m.Handle("GET /api/v1/tokens", s.au.RequireAuth(http.HandlerFunc(s.handleListTokens)))
-	m.Handle("DELETE /api/v1/tokens/{id}", s.au.RequireAuth(http.HandlerFunc(s.handleDeleteToken)))
+	m.Handle("DELETE /api/v1/tokens/{id}", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleDeleteToken))))
+	m.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mountDist()
 	s.mountUI()
 }
 
-// Handler returns the root handler with panic recovery.
+// handleHealthz serves an unauthenticated liveness probe that also checks
+// DB connectivity (SELECT 1 via Ping).
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if err := s.st.Ping(); err != nil {
+		http.Error(w, "db unreachable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte("ok"))
+}
+
+// loginLimiter is a fixed-window per-IP rate limiter for the login
+// endpoint (in-memory; resets when the server restarts, which is
+// acceptable for brute-force slowing on a self-hosted instance).
+type loginLimiter struct {
+	mu      sync.Mutex
+	window  time.Time
+	limit   int
+	perDur  time.Duration
+	hits    map[string]int
+	lastHit time.Time
+}
+
+func newLoginLimiter(limit int, per time.Duration) *loginLimiter {
+	return &loginLimiter{limit: limit, perDur: per, hits: map[string]int{}}
+}
+
+// allow records one attempt from ip and reports whether it is within the
+// limit. Each new window resets all counters.
+func (l *loginLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if !l.window.IsZero() && now.Sub(l.window) >= l.perDur {
+		l.hits = map[string]int{}
+		l.window = now
+	}
+	if l.window.IsZero() {
+		l.window = now
+	}
+	l.hits[ip]++
+	l.lastHit = now
+	return l.hits[ip] <= l.limit
+}
+
+// clientIP extracts the remote address host part. It deliberately ignores
+// X-Forwarded-For: with an untrusted proxy chain that header is trivially
+// spoofable, and the limiter only needs a stable per-client key.
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// Handler returns the root handler with security headers on every response
+// (UI and API), request logging, and panic recovery.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
+				log.Printf("panic: %v\n%s", rec, debug.Stack())
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 			}
 		}()
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		s.mux.ServeHTTP(w, r)
 	})
 }

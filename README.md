@@ -45,7 +45,33 @@ assistant 回复、工具调用与结果全部原文入库），并与 git repo/
 docker compose up -d          # 监听 :8080，数据在 named volume
 ```
 
+容器以非 root 用户（uid 1000）运行。首次启动前如遇数据卷权限报错，
+对挂载目录执行一次 `chown -R 1000:1000 <数据目录>`（named volume 通常
+无需处理；fnOS 的 bind mount `./data` 需要）。
+
 本地裸跑也可以：`recall serve --addr :8080 --db recall.db`。
+
+### 备份
+
+SQLite 在 WAL 模式下**不要直接拷贝 .db 文件**（可能与 WAL 不一致）。用：
+
+```bash
+recall backup --db /data/recall.db --out /backup/recall-$(date +%F).db   # VACUUM INTO 快照
+# 或服务器上有 sqlite3 时：sqlite3 /data/recall.db ".backup /backup/recall.db"
+```
+
+### 数据保留（prune）
+
+```bash
+recall prune --before 2026-01-01T00:00:00Z    # 删除 2026-01-01 前未再更新的会话（含消息/关联）
+```
+
+### shell 补全
+
+```bash
+recall completion bash > ~/.local/share/bash-completion/completions/recall   # bash
+recall completion zsh  > ~/.zfunc/_recall                                    # zsh（fpath 加入 ~/.zfunc 后 compinit）
+```
 
 ### 2. 建号与发 token（容器内执行，注意 `--db` 指向数据卷）
 

@@ -248,6 +248,73 @@ func TestRunDoctor(t *testing.T) {
 	_ = base
 }
 
+// Doctor reports cursor drift (local transcript shrank below the uploaded
+// cursor) and pending upload failures (last_error) from state.json.
+func TestDoctorDriftAndLastError(t *testing.T) {
+	base, _ := installEnv(t)
+	ts := meServer(t, "alice", 0)
+	if err := cmdInstall([]string{"--server", ts.URL, "--token", "rk_good", "--yes"}); err != nil {
+		t.Fatal(err)
+	}
+
+	mkWire := func(sessionID string, lines int) {
+		p := filepath.Join(base, "kimi", "sessions", "wd", sessionID, "agents", "main", "wire.jsonl")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		var b strings.Builder
+		for i := 0; i < lines; i++ {
+			b.WriteString(fmt.Sprintf("{\"type\":\"user\",\"content\":\"l%d\"}\n", i))
+		}
+		os.WriteFile(p, []byte(b.String()), 0o644)
+	}
+
+	st, _ := config.LoadState()
+	mkWire("s_drift", 3)  // 3 local lines < cursor 5 → drift WARN
+	mkWire("s_grown", 8)  // local grew past cursor 2 → fine
+	mkWire("s_gone", 4)   // cursor 4 matches → fine; deleted below
+	st.Set("kimi-code/s_drift", config.SessionState{Cursor: 5, UpdatedAt: "2026-08-16T10:00:00Z"})
+	st.Set("kimi-code/s_grown", config.SessionState{Cursor: 2, UpdatedAt: "2026-08-16T10:00:00Z"})
+	st.Set("kimi-code/s_gone", config.SessionState{Cursor: 4, UpdatedAt: "2026-08-16T10:00:00Z"})
+	st.Set("kimi-code/s_err", config.SessionState{Cursor: 1, LastError: "read wire.jsonl: bufio.Scanner: token too long"})
+	st.Set("opencode/s_oc", config.SessionState{Cursor: 9}) // no local transcript → skip
+	st.Set("zcode/s_zc", config.SessionState{Cursor: 9})    // staged copy gone → skip
+	st.Save()
+
+	var out strings.Builder
+	fails := runDoctor(&out)
+	report := out.String()
+
+	if !strings.Contains(report, "游标漂移") || !strings.Contains(report, "kimi-code/s_drift") || !strings.Contains(report, "本地 3 行 < 已上传 cursor 5") {
+		t.Errorf("drift WARN missing:\n%s", report)
+	}
+	// Only the shrunken session is flagged; the grown one is not.
+	for _, flagged := range strings.Split(report, "\n") {
+		if strings.Contains(flagged, "漂移") && !strings.Contains(flagged, "s_drift") {
+			t.Errorf("wrong session flagged as drift: %q", flagged)
+		}
+	}
+	if !strings.Contains(report, "上传失败待重试") || !strings.Contains(report, "s_err") || !strings.Contains(report, "token too long") {
+		t.Errorf("last_error FAIL missing:\n%s", report)
+	}
+	if fails < 1 {
+		t.Errorf("last_error must count as FAIL, got %d", fails)
+	}
+
+	// Deleted local file → not drift (cleaned up is fine), but the error
+	// entry keeps failing doctor until a successful retry clears it.
+	os.RemoveAll(filepath.Join(base, "kimi", "sessions", "wd", "s_gone"))
+	out.Reset()
+	runDoctor(&out)
+	after := out.String()
+	for _, flagged := range strings.Split(after, "\n") {
+		if strings.Contains(flagged, "漂移") && strings.Contains(flagged, "s_gone") {
+			t.Errorf("missing transcript must not be drift: %q", flagged)
+		}
+	}
+	if !strings.Contains(after, "上传失败待重试") {
+		t.Errorf("last_error FAIL must persist:\n%s", after)
+	}
+}
+
 func TestDoctorExitCode(t *testing.T) {
 	installEnv(t)
 	// No config: cmdDoctor must return an error (non-zero exit).

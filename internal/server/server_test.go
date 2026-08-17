@@ -19,6 +19,7 @@ type testEnv struct {
 	ts  *httptest.Server
 	st  *store.Store
 	au  *auth.Service
+	srv *Server
 	t   *testing.T
 	seq int
 }
@@ -34,9 +35,10 @@ func newEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("auth service: %v", err)
 	}
-	ts := httptest.NewServer(New(st, au).Handler())
+	srv := New(st, au)
+	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &testEnv{ts: ts, st: st, au: au, t: t}
+	return &testEnv{ts: ts, st: st, au: au, srv: srv, t: t}
 }
 
 func (e *testEnv) createUser(name, password string, admin bool) *store.User {
@@ -219,8 +221,613 @@ func TestIngestIdempotency(t *testing.T) {
 			t.Errorf("link created_by = %v, want auto", lj["created_by"])
 		}
 	}
-	if str(detail["session"].(map[string]any)["repo_url"]) != "git@x:a/r.git" {
-		t.Errorf("session repo_url not stored")
+	if str(detail["session"].(map[string]any)["repo_url"]) != "x/a/r" {
+		t.Errorf("session repo_url not stored in normalized form")
+	}
+}
+
+// An opencode tool part re-sent with evolved content under the same
+// external_message_id updates the stored message instead of being dropped
+// by the (session_id, seq) conflict; the conflict counter reports
+// unresolvable same-seq rewrites that carry no external id.
+func TestIngestSeqConflictResolution(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	first := map[string]any{
+		"agent": "opencode", "external_session_id": "oc-1",
+		"messages": []map[string]any{
+			{"seq": 1, "external_message_id": "prt_1", "role": "user", "content": "run the tests"},
+			{"seq": 2, "external_message_id": "prt_2", "role": "tool_call", "tool_name": "bash", "content": `{"cmd":"go test"}`},
+			{"seq": 3, "role": "assistant", "content": "plain line-based message"},
+		},
+	}
+	code, res := e.ingest(tok, first)
+	if code != 200 || num(res["messages_inserted"]) != 3 {
+		t.Fatalf("first ingest: %d %v", code, res)
+	}
+	sid := num(res["session_id"])
+
+	second := map[string]any{
+		"agent": "opencode", "external_session_id": "oc-1",
+		"messages": []map[string]any{
+			{"seq": 1, "external_message_id": "prt_1", "role": "user", "content": "run the tests"},
+			{"seq": 2, "external_message_id": "prt_2", "role": "tool_result", "tool_name": "bash", "content": "all tests passed"},
+			{"seq": 3, "role": "assistant", "content": "rewritten without an id"},
+		},
+	}
+	code, res = e.ingest(tok, second)
+	if code != 200 {
+		t.Fatalf("second ingest: %d %v", code, res)
+	}
+	if num(res["messages_updated"]) != 2 {
+		t.Errorf("messages_updated = %v, want 2 (matched by external id)", res["messages_updated"])
+	}
+	if num(res["messages_conflicted"]) != 1 {
+		t.Errorf("messages_conflicted = %v, want 1 (no external id)", res["messages_conflicted"])
+	}
+	if num(res["messages_inserted"]) != 0 {
+		t.Errorf("messages_inserted = %v, want 0", res["messages_inserted"])
+	}
+
+	code, detail := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d", int64(sid)), tok, "", nil)
+	if code != 200 {
+		t.Fatalf("detail: %d", code)
+	}
+	msgs := detail["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("stored %d messages, want 3", len(msgs))
+	}
+	tool := msgs[1].(map[string]any)
+	if tool["role"] != "tool_result" || tool["content"] != "all tests passed" {
+		t.Errorf("tool message not updated in place: %v", tool)
+	}
+	if num(tool["seq"]) != 2 {
+		t.Errorf("updated message must keep its seq: %v", tool["seq"])
+	}
+	// No external id + changed content: the stored row is kept verbatim.
+	plain := msgs[2].(map[string]any)
+	if plain["content"] != "plain line-based message" {
+		t.Errorf("stored row must not be overwritten: %v", plain)
+	}
+}
+
+// Ingest carries the task label; resends without it keep the stored label
+// (no drift), and the list endpoint filters by task within the user.
+func TestIngestTaskLabelAndFilter(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	code, res := e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "t1", "task": "refactor-auth",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "start"}},
+	})
+	if code != 200 {
+		t.Fatalf("ingest: %d %v", code, res)
+	}
+	sid := int64(num(res["session_id"]))
+
+	// Resend without task: label preserved.
+	code, _ = e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "t1",
+		"messages": []map[string]any{{"seq": 2, "role": "assistant", "content": "go"}},
+	})
+	if code != 200 {
+		t.Fatal(code)
+	}
+	code, detail := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid), tok, "", nil)
+	if code != 200 || str(detail["session"].(map[string]any)["task"]) != "refactor-auth" {
+		t.Fatalf("task label not persisted: %d %v", code, detail["session"])
+	}
+
+	// Another session, another task, another user with the same task.
+	e.ingest(tok, map[string]any{"agent": "opencode", "external_session_id": "t2", "task": "other"})
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	e.ingest(e.tokenFor(u2), map[string]any{"agent": "zcode", "external_session_id": "t3", "task": "refactor-auth"})
+
+	code, list := e.do("GET", "/api/v1/sessions?task=refactor-auth", tok, "", nil)
+	if code != 200 || num(list["total"]) != 1 {
+		t.Fatalf("task filter: %d total=%v, want 1 (user-isolated)", code, list["total"])
+	}
+	got := list["sessions"].([]any)[0].(map[string]any)
+	if str(got["task"]) != "refactor-auth" || str(got["external_session_id"]) != "t1" {
+		t.Errorf("filtered row wrong: %v", got)
+	}
+	if code, list := e.do("GET", "/api/v1/sessions?task=missing", tok, "", nil); code != 200 || num(list["total"]) != 0 {
+		t.Errorf("no-match task filter: %d %v", code, list["total"])
+	}
+}
+
+// Repo URLs are normalized on every write path: ingest session repo_url,
+// auto links, and manual links all store the canonical form.
+func TestRepoURLNormalizedOnWrite(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	code, res := e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "n1",
+		"repo_url": "https://GitHub.com/A/R.git/", "head_commit": "abc123",
+	})
+	if code != 200 {
+		t.Fatalf("ingest: %d %v", code, res)
+	}
+	sid := int64(num(res["session_id"]))
+
+	// Manual link with a different spelling folds to the same canonical form.
+	code, link := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), tok, "",
+		map[string]any{"repo_url": "git@github.com:manual/r.git", "commit_hash": "fff000"})
+	if code != 201 {
+		t.Fatalf("manual link: %d %v", code, link)
+	}
+	if str(link["repo_url"]) != "github.com/manual/r" {
+		t.Errorf("manual link repo_url = %q, want normalized", str(link["repo_url"]))
+	}
+
+	_, detail := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid), tok, "", nil)
+	sess := detail["session"].(map[string]any)
+	if str(sess["repo_url"]) != "github.com/A/R" {
+		t.Errorf("session repo_url = %q, want normalized (path case kept)", str(sess["repo_url"]))
+	}
+	links := detail["git_links"].([]any)
+	if len(links) != 2 {
+		t.Fatalf("stored %d links, want 2 (auto head + manual)", len(links))
+	}
+	for _, l := range links {
+		if r := str(l.(map[string]any)["repo_url"]); r != "github.com/A/R" && r != "github.com/manual/r" {
+			t.Errorf("link repo_url %q not normalized", r)
+		}
+	}
+	// Filter with the raw scp spelling recalls the session.
+	if code, list := e.do("GET", "/api/v1/sessions?repo=git@github.com:A/R.git", tok, "", nil); code != 200 || num(list["total"]) != 1 {
+		t.Errorf("normalized filter match: %d total=%v", code, list["total"])
+	}
+}
+
+// GET /api/v1/projects requires auth, is user-isolated, and aggregates
+// repo membership from both sessions.repo_url and git_links.
+func TestProjectsEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	if code, _ := e.do("GET", "/api/v1/projects", "", "", nil); code != 401 {
+		t.Errorf("no auth: got %d, want 401", code)
+	}
+
+	_, r1 := e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "pr-1", "repo_url": "git@x:a/r.git",
+		"head_commit": "aaa111",
+		"messages":    []map[string]any{{"seq": 1, "role": "user", "content": "one"}},
+	})
+	e.ingest(tok, map[string]any{
+		"agent": "opencode", "external_session_id": "pr-2", "repo_url": "https://x/a/r",
+	})
+	// Session whose repo lives only in a manual link.
+	_, r3 := e.ingest(tok, map[string]any{"agent": "manual", "external_session_id": "pr-3"})
+	e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", int64(num(r3["session_id"]))), tok, "",
+		map[string]any{"repo_url": "git@x:only/r.git", "commit_hash": "bbb222"})
+	// No repo at all.
+	e.ingest(tok, map[string]any{"agent": "manual", "external_session_id": "pr-4"})
+	// Another user's project must not leak.
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	e.ingest(e.tokenFor(u2), map[string]any{"agent": "zcode", "external_session_id": "pr-5", "repo_url": "git@x:other/r.git"})
+
+	code, res := e.do("GET", "/api/v1/projects", tok, "", nil)
+	if code != 200 {
+		t.Fatalf("projects: %d %v", code, res)
+	}
+	list := res["projects"].([]any)
+	if len(list) != 2 {
+		t.Fatalf("got %v projects, want 2 (a/r folded + only/r): %v", len(list), list)
+	}
+	first := list[0].(map[string]any) // most recent activity: pr-3's manual link session
+	if str(first["repo_url"]) != "x/only/r" || num(first["session_count"]) != 1 || str(first["last_activity"]) == "" {
+		t.Errorf("first project wrong: %v", first)
+	}
+	second := list[1].(map[string]any)
+	if str(second["repo_url"]) != "x/a/r" || num(second["session_count"]) != 2 {
+		t.Errorf("a/r project wrong (spellings must fold, dedup count): %v", second)
+	}
+	_ = r1 // session ids unused beyond ingest
+}
+
+// sort=started_at&order=asc works end to end; invalid values fall back to
+// the default without erroring.
+func TestSessionsSortOrderEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	mk := func(ext, started string) {
+		e.ingest(tok, map[string]any{"agent": "manual", "external_session_id": ext, "started_at": started,
+			"messages": []map[string]any{{"seq": 1, "role": "user", "content": "x"}}})
+	}
+	mk("s-old", "2026-01-01T00:00:00Z")
+	mk("s-new", "2026-03-01T00:00:00Z")
+
+	_, res := e.do("GET", "/api/v1/sessions?sort=started_at&order=asc", tok, "", nil)
+	sessions := res["sessions"].([]any)
+	if num(sessions[0].(map[string]any)["id"]) > num(sessions[1].(map[string]any)["id"]) {
+		t.Errorf("started_at asc must list the older session first: %v", sessions)
+	}
+	if str(sessions[0].(map[string]any)["external_session_id"]) != "s-old" {
+		t.Errorf("first row = %v, want s-old", sessions[0])
+	}
+
+	if code, res := e.do("GET", "/api/v1/sessions?sort=bogus&order=sideways", tok, "", nil); code != 200 {
+		t.Errorf("invalid sort/order must fall back, got %d %v", code, res)
+	}
+	// latest_commit surfaces the most recent link hash on list rows.
+	e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", int64(num(res["sessions"].([]any)[0].(map[string]any)["id"]))), tok, "",
+		map[string]any{"repo_url": "x/l/r", "commit_hash": "abcdef1234"})
+	_, res2 := e.do("GET", "/api/v1/sessions?sort=started_at&order=asc", tok, "", nil)
+	first := res2["sessions"].([]any)[0].(map[string]any)
+	if str(first["latest_commit"]) != "abcdef1234" {
+		t.Errorf("latest_commit = %v, want the newest link hash", first["latest_commit"])
+	}
+}
+
+// /healthz is unauthenticated, returns ok, and carries the security headers.
+func TestHealthz(t *testing.T) {
+	e := newEnv(t)
+	resp, body := get(t, e.ts.URL+"/healthz", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz: got %d, want 200", resp.StatusCode)
+	}
+	if body != "ok" {
+		t.Errorf("healthz body = %q, want ok", body)
+	}
+}
+
+// Every response (UI pages, API, healthz) carries the security headers.
+func TestSecurityHeaders(t *testing.T) {
+	e := newEnv(t)
+	e.createUser("alice", "pw-secret-1", false)
+	for _, path := range []string{"/login", "/app.js", "/healthz", "/install.sh"} {
+		resp, _ := get(t, e.ts.URL+path, "")
+		if resp.StatusCode == http.StatusInternalServerError {
+			t.Fatalf("%s: %d", path, resp.StatusCode)
+		}
+		for h, want := range map[string]string{
+			"Content-Security-Policy": "default-src 'self'",
+			"X-Content-Type-Options":  "nosniff",
+			"X-Frame-Options":         "DENY",
+		} {
+			if got := resp.Header.Get(h); got != want {
+				t.Errorf("%s: %s = %q, want %q", path, h, got, want)
+			}
+		}
+	}
+	// API responses too.
+	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/api/auth/login", strings.NewReader(`{}`))
+	resp, err := e.ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Content-Security-Policy") != "default-src 'self'" {
+		t.Error("API response missing CSP header")
+	}
+}
+
+// Login is rate-limited per IP beyond the burst allowance.
+func TestLoginRateLimit(t *testing.T) {
+	e := newEnv(t)
+	e.createUser("alice", "pw-secret-1", false)
+	// 10 attempts per minute are allowed; wrong passwords do not lock the
+	// account, only the IP for the window.
+	for i := 0; i < 10; i++ {
+		if code, _ := e.do("POST", "/api/auth/login", "", "", map[string]string{"username": "alice", "password": "wrong"}); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i+1, code)
+		}
+	}
+	if code, _ := e.do("POST", "/api/auth/login", "", "", map[string]string{"username": "alice", "password": "pw-secret-1"}); code != http.StatusTooManyRequests {
+		t.Errorf("11th attempt: got %d, want 429", code)
+	}
+	// The limiter is per IP: a different RemoteAddr still gets in. httptest
+	// reuses 127.0.0.1, so verify the limiter directly instead.
+	if !e.srv.login.allow("9.9.9.9") {
+		t.Error("different IP must not be affected")
+	}
+}
+
+// Ingest rejects message seq < 1.
+func TestIngestSeqValidation(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+	bad := map[string]any{"agent": "a", "external_session_id": "s",
+		"messages": []map[string]any{{"seq": 0, "role": "user", "content": "x"}}}
+	if code, res := e.ingest(tok, bad); code != http.StatusBadRequest {
+		t.Errorf("seq=0: got %d %v, want 400", code, res)
+	}
+	badNeg := map[string]any{"agent": "a", "external_session_id": "s",
+		"messages": []map[string]any{{"seq": -3, "role": "user", "content": "x"}}}
+	if code, _ := e.ingest(tok, badNeg); code != http.StatusBadRequest {
+		t.Errorf("seq=-3: got %d, want 400", code)
+	}
+	good := map[string]any{"agent": "a", "external_session_id": "s",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "x"}}}
+	if code, _ := e.ingest(tok, good); code != http.StatusOK {
+		t.Errorf("seq=1: got %d, want 200", code)
+	}
+}
+
+// GET /sessions?q= returns per-session snippets with seq anchors and
+// control-char markers; no q → no snippets field.
+func TestSearchSnippetsEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+	e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "sn-e2e",
+		"messages": []map[string]any{
+			{"seq": 1, "role": "user", "content": "hello world opener"},
+			{"seq": 2, "role": "assistant", "content": "the needle rests here"},
+		},
+	})
+
+	code, res := e.do("GET", "/api/v1/sessions?q=needle", tok, "", nil)
+	if code != 200 {
+		t.Fatalf("search: %d %v", code, res)
+	}
+	sessions := res["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("got %v sessions, want 1", len(sessions))
+	}
+	row := sessions[0].(map[string]any)
+	snippets, ok := row["snippets"].([]any)
+	if !ok || len(snippets) != 1 {
+		t.Fatalf("snippets missing or wrong: %v", row["snippets"])
+	}
+	sn := snippets[0].(map[string]any)
+	if num(sn["seq"]) != 2 {
+		t.Errorf("snippet seq = %v, want 2", sn["seq"])
+	}
+	if !strings.Contains(str(sn["text"]), "needle") || !strings.Contains(str(sn["text"]), "\x01") {
+		t.Errorf("snippet text = %q, want marked hit", str(sn["text"]))
+	}
+
+	// Without q the snippets field is absent.
+	_, res2 := e.do("GET", "/api/v1/sessions", tok, "", nil)
+	for _, raw := range res2["sessions"].([]any) {
+		if _, present := raw.(map[string]any)["snippets"]; present {
+			t.Error("snippets must be omitted without q")
+		}
+	}
+}
+
+// The session detail endpoint pages its transcript via from_seq/limit
+// (default: full transcript), and list rows carry message_count.
+func TestSessionDetailPagingAndCounts(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	var msgs []map[string]any
+	for i := 1; i <= 7; i++ {
+		msgs = append(msgs, map[string]any{"seq": i, "role": "user", "content": fmt.Sprintf("m%d", i)})
+	}
+	_, res := e.ingest(tok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "pg", "messages": msgs,
+	})
+	sid := int64(num(res["session_id"]))
+
+	seqs := func(list []any) []int64 {
+		var out []int64
+		for _, m := range list {
+			out = append(out, int64(num(m.(map[string]any)["seq"])))
+		}
+		return out
+	}
+
+	// Default: everything.
+	_, d := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d", sid), tok, "", nil)
+	if got := seqs(d["messages"].([]any)); len(got) != 7 || got[0] != 1 || got[6] != 7 {
+		t.Fatalf("full transcript: %v", got)
+	}
+	if num(d["session"].(map[string]any)["message_count"]) != 7 {
+		t.Errorf("detail message_count = %v, want 7", d["session"].(map[string]any)["message_count"])
+	}
+
+	// Latest window.
+	_, d = e.do("GET", fmt.Sprintf("/api/v1/sessions/%d?limit=3", sid), tok, "", nil)
+	if got := seqs(d["messages"].([]any)); fmt.Sprint(got) != "[5 6 7]" {
+		t.Fatalf("latest window: %v", got)
+	}
+	// Load earlier below seq 5.
+	_, d = e.do("GET", fmt.Sprintf("/api/v1/sessions/%d?from_seq=5&limit=3", sid), tok, "", nil)
+	if got := seqs(d["messages"].([]any)); fmt.Sprint(got) != "[2 3 4]" {
+		t.Fatalf("earlier window: %v", got)
+	}
+	// Bad params.
+	if code, _ := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d?from_seq=-1", sid), tok, "", nil); code != 400 {
+		t.Errorf("negative from_seq: %d, want 400", code)
+	}
+	if code, _ := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d?limit=0", sid), tok, "", nil); code != 400 {
+		t.Errorf("limit=0: %d, want 400", code)
+	}
+	if code, _ := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d?limit=9999", sid), tok, "", nil); code != 400 {
+		t.Errorf("limit>5000: %d, want 400", code)
+	}
+
+	// List rows carry message_count too.
+	_, l := e.do("GET", "/api/v1/sessions", tok, "", nil)
+	rows := l["sessions"].([]any)
+	if len(rows) != 1 || num(rows[0].(map[string]any)["message_count"]) != 7 {
+		t.Fatalf("list message_count wrong: %v", rows)
+	}
+}
+
+// GET /api/v1/sessions/{id}/links returns just the links, auth-guarded and
+// ownership-isolated.
+func TestSessionLinksEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+
+	_, res := e.ingest(tok1, map[string]any{
+		"agent": "kimi-code", "external_session_id": "lk", "repo_url": "x/a/r", "head_commit": "aaa111",
+	})
+	sid := int64(num(res["session_id"]))
+
+	if code, _ := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid)+"/links", "", "", nil); code != 401 {
+		t.Errorf("anonymous links: %d, want 401", code)
+	}
+	if code, _ := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid)+"/links", tok2, "", nil); code != 404 {
+		t.Errorf("other user's links: %d, want 404", code)
+	}
+
+	// Add a manual link, then the endpoint reflects both without messages.
+	e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), tok1, "",
+		map[string]any{"repo_url": "x/b/r", "commit_hash": "bbb222"})
+	code, d := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid)+"/links", tok1, "", nil)
+	if code != 200 {
+		t.Fatalf("links: %d %v", code, d)
+	}
+	links := d["git_links"].([]any)
+	if len(links) != 2 {
+		t.Fatalf("got %v links, want 2", len(links))
+	}
+	if _, hasMsgs := d["messages"]; hasMsgs {
+		t.Error("links endpoint must not return messages")
+	}
+	for _, l := range links {
+		lj := l.(map[string]any)
+		if str(lj["repo_url"]) != "x/a/r" && str(lj["repo_url"]) != "x/b/r" {
+			t.Errorf("unexpected link: %v", lj)
+		}
+	}
+}
+
+// Read-only tokens pass the query endpoints and are 403'd on every
+// mutating one; the flag round-trips through the token APIs.
+func TestReadOnlyTokenMatrix(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	rwTok := e.tokenFor(u)
+
+	code, res := e.do("POST", "/api/v1/tokens", rwTok, "", map[string]any{"name": "ro", "read_only": true})
+	if code != 201 || res["read_only"] != true {
+		t.Fatalf("create read-only token: %d %v", code, res)
+	}
+	roTok, _ := res["token"].(string)
+
+	// Seed one session with a link via the full token.
+	_, r1 := e.ingest(rwTok, map[string]any{
+		"agent": "kimi-code", "external_session_id": "ro-1", "repo_url": "x/a/r", "head_commit": "aaa111",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "hello"}},
+	})
+	sid := int64(num(r1["session_id"]))
+
+	// Queries allowed.
+	for _, path := range []string{
+		"/api/v1/sessions", "/api/v1/projects",
+		fmt.Sprintf("/api/v1/sessions/%d", sid), fmt.Sprintf("/api/v1/sessions/%d/links", sid),
+		"/healthz",
+	} {
+		if code, _ := e.do("GET", path, roTok, "", nil); code != 200 {
+			t.Errorf("GET %s with read-only token: %d, want 200", path, code)
+		}
+	}
+
+	// Writes rejected.
+	if code, _ := e.ingest(roTok, map[string]any{"agent": "a", "external_session_id": "x"}); code != 403 {
+		t.Errorf("ingest with read-only token: %d, want 403", code)
+	}
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), roTok, "",
+		map[string]any{"repo_url": "x/b/r", "commit_hash": "bbb"}); code != 403 {
+		t.Errorf("create link: %d, want 403", code)
+	}
+	if code, _ := e.do("DELETE", "/api/v1/links/1", roTok, "", nil); code != 403 {
+		t.Errorf("delete link: %d, want 403", code)
+	}
+	if code, _ := e.do("DELETE", fmt.Sprintf("/api/v1/sessions/%d", sid), roTok, "", nil); code != 403 {
+		t.Errorf("delete session: %d, want 403", code)
+	}
+	if code, _ := e.do("POST", "/api/v1/prune", roTok, "", map[string]string{"before": "2026-01-01T00:00:00Z"}); code != 403 {
+		t.Errorf("prune: %d, want 403", code)
+	}
+	if code, _ := e.do("POST", "/api/v1/tokens", roTok, "", map[string]any{"name": "x"}); code != 403 {
+		t.Errorf("create token: %d, want 403", code)
+	}
+
+	// The full token still writes, and the list API shows the flag.
+	if code, _ := e.do("POST", "/api/v1/tokens", rwTok, "", map[string]any{"name": "ok"}); code != 201 {
+		t.Errorf("full token blocked from write: %d", code)
+	}
+	_, tl := e.do("GET", "/api/v1/tokens", rwTok, "", nil)
+	var sawRO bool
+	for _, raw := range tl["tokens"].([]any) {
+		tj := raw.(map[string]any)
+		if tj["name"] == "ro" && tj["read_only"] == true {
+			sawRO = true
+		}
+	}
+	if !sawRO {
+		t.Errorf("token list missing read_only flag: %v", tl["tokens"])
+	}
+
+	// Web session cookie (a human in the browser) is unaffected.
+	cookie := e.loginCookie("alice", "pw-secret-1")
+	if code, _ := e.do("GET", "/api/v1/sessions", "", cookie, nil); code != 200 {
+		t.Errorf("session cookie read: %d", code)
+	}
+}
+
+// DELETE /api/v1/sessions/{id} removes the session (owner-only); POST
+// /api/v1/prune deletes old sessions and reports the count.
+func TestDeleteAndPruneEndpoints(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+
+	mk := func(tok, ext string, msgs int) int64 {
+		var list []map[string]any
+		for i := 0; i < msgs; i++ {
+			list = append(list, map[string]any{"seq": i + 1, "role": "user", "content": "x"})
+		}
+		_, res := e.ingest(tok, map[string]any{"agent": "manual", "external_session_id": ext, "messages": list})
+		return int64(num(res["session_id"]))
+	}
+	s1 := mk(tok1, "p1", 2)
+	s2 := mk(tok1, "p2", 1)
+	mk(tok2, "p3", 1) // other user, untouched
+
+	// Ownership on delete.
+	if code, _ := e.do("DELETE", fmt.Sprintf("/api/v1/sessions/%d", s1), tok2, "", nil); code != 404 {
+		t.Errorf("cross-user delete: %d, want 404", code)
+	}
+	if code, _ := e.do("DELETE", fmt.Sprintf("/api/v1/sessions/%d", s1), tok1, "", nil); code != 204 {
+		t.Errorf("delete: %d, want 204", code)
+	}
+	if code, _ := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d", s1), tok1, "", nil); code != 404 {
+		t.Errorf("deleted session still readable: %d", code)
+	}
+
+	// Prune validation.
+	if code, _ := e.do("POST", "/api/v1/prune", tok1, "", map[string]string{"before": ""}); code != 400 {
+		t.Errorf("missing before: %d, want 400", code)
+	}
+	if code, _ := e.do("POST", "/api/v1/prune", tok1, "", map[string]string{"before": "not-a-date"}); code != 400 {
+		t.Errorf("bad before: %d, want 400", code)
+	}
+	// Prune with a far-future cutoff removes alice's remaining session.
+	code, res := e.do("POST", "/api/v1/prune", tok1, "", map[string]string{"before": "2999-01-01T00:00:00Z"})
+	if code != 200 || num(res["sessions_deleted"]) != 1 {
+		t.Fatalf("prune: %d %v, want 1 deleted", code, res)
+	}
+	if code, _ := e.do("GET", fmt.Sprintf("/api/v1/sessions/%d", s2), tok1, "", nil); code != 404 {
+		t.Errorf("pruned session still readable: %d", code)
+	}
+	// Bob's data intact.
+	if code, l := e.do("GET", "/api/v1/sessions", tok2, "", nil); code != 200 || num(l["total"]) != 1 {
+		t.Errorf("bob after alice's prune: %d total=%v", code, l["total"])
 	}
 }
 

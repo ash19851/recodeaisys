@@ -9,9 +9,18 @@
 <header id="topbar"></header>
 <main class="wrap">
   <div id="detail-head"></div>
+  <div class="toolbar">
+    <input id="msg-filter" placeholder="消息内关键词过滤（只显示命中消息并高亮）…">
+    <button id="toggle-tools" class="btn small">隐藏工具消息</button>
+    <button id="copy-md" class="btn small">复制为 markdown</button>
+  </div>
   <div class="cols">
     <section id="transcript" class="transcript"></section>
     <aside class="side">
+      <div class="card" id="task-card" hidden>
+        <h3>同任务的其他会话</h3>
+        <div id="task-siblings"></div>
+      </div>
       <div class="card">
         <h3>Git 关联</h3>
         <div id="links"></div>
