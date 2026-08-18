@@ -8,7 +8,7 @@ import (
 
 func TestEmbeddedAssets(t *testing.T) {
 	for _, name := range []string{
-		"index.html", "login.html", "session.html", "tokens.html", "users.html", "projects.html", "app.js", "style.css",
+		"index.html", "login.html", "session.html", "tokens.html", "users.html", "projects.html", "task.html", "app.js", "style.css",
 	} {
 		b, err := fs.ReadFile(FS, name)
 		if err != nil {
@@ -22,7 +22,7 @@ func TestEmbeddedAssets(t *testing.T) {
 }
 
 func TestPagesReferenceApp(t *testing.T) {
-	for _, name := range []string{"index.html", "login.html", "session.html", "tokens.html", "users.html", "projects.html"} {
+	for _, name := range []string{"index.html", "login.html", "session.html", "tokens.html", "users.html", "projects.html", "task.html"} {
 		b, err := fs.ReadFile(FS, name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)

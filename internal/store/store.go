@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"recordaisys/internal/gitlink"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -127,7 +129,7 @@ var schemaStatements = []string{
 
 // schemaVersion is the current schema revision. Bump it when adding a
 // migration below.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // migrations holds the incremental DDL moving a database from version n-1
 // to n. Version 1 is the baseline created by schemaStatements above and is
@@ -141,6 +143,13 @@ var migrations = map[int][]string{
 	3: {
 		`ALTER TABLE api_tokens ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0`,
 	},
+}
+
+// goMigrations holds per-version Go migrations for changes SQL statements
+// cannot express. Each runs after its version's DDL (if any) and before
+// schema_version is recorded, so a failure retries on the next Open.
+var goMigrations = map[int]func(*sql.DB) error{
+	4: migrateV4NormalizeRepoURLs,
 }
 
 func (s *Store) migrate() error {
@@ -170,8 +179,114 @@ func (s *Store) migrate() error {
 				return fmt.Errorf("migrate to v%d: %w", v, err)
 			}
 		}
+		if fn := goMigrations[v]; fn != nil {
+			if err := fn(s.db); err != nil {
+				return fmt.Errorf("migrate to v%d: %w", v, err)
+			}
+		}
 		if err := s.SetMeta("schema_version", strconv.Itoa(v)); err != nil {
 			return fmt.Errorf("migrate: record schema_version %d: %w", v, err)
+		}
+	}
+	return nil
+}
+
+// migrateV4NormalizeRepoURLs backfills repo URL normalization over rows
+// written by pre-normalization binaries: sessions.repo_url and
+// git_links.repo_url are rewritten to their canonical form (see
+// gitlink.NormalizeRepoURL) so project grouping and repo filters agree.
+// In git_links, differently spelled duplicates can fold onto the same
+// UNIQUE(session_id, repo_url, commit_hash) key: UPDATE OR IGNORE keeps
+// the existing row and the leftover still-raw duplicate is deleted — the
+// same first-wins semantics as insert-time ON CONFLICT DO NOTHING. The
+// migration is idempotent: already-normalized rows no longer change.
+func migrateV4NormalizeRepoURLs(db *sql.DB) error {
+	if err := normalizeSessionsRepoURLs(db); err != nil {
+		return err
+	}
+	return normalizeGitLinksRepoURLs(db)
+}
+
+func normalizeSessionsRepoURLs(db *sql.DB) error {
+	// Drain and close the cursor first: the single connection must be free
+	// before the UPDATEs run.
+	rows, err := db.Query(`SELECT id, repo_url FROM sessions WHERE repo_url <> '' ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	type idRepo struct {
+		id   int64
+		repo string
+	}
+	var dirty []idRepo
+	for rows.Next() {
+		var r idRepo
+		if err := rows.Scan(&r.id, &r.repo); err != nil {
+			rows.Close()
+			return err
+		}
+		if n := gitlink.NormalizeRepoURL(r.repo); n != r.repo {
+			dirty = append(dirty, idRepo{r.id, n})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, r := range dirty {
+		if _, err := db.Exec(`UPDATE sessions SET repo_url = ? WHERE id = ?`, r.repo, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeGitLinksRepoURLs(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, repo_url FROM git_links WHERE repo_url <> '' ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	type idRepo struct {
+		id   int64
+		repo string // raw spelling, for detecting ignored updates
+		norm string
+	}
+	var dirty []idRepo
+	for rows.Next() {
+		var r idRepo
+		if err := rows.Scan(&r.id, &r.repo); err != nil {
+			rows.Close()
+			return err
+		}
+		if n := gitlink.NormalizeRepoURL(r.repo); n != r.repo {
+			r.norm = n
+			dirty = append(dirty, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, r := range dirty {
+		if _, err := db.Exec(`UPDATE OR IGNORE git_links SET repo_url = ? WHERE id = ?`, r.norm, r.id); err != nil {
+			return err
+		}
+		// A still-raw row hit the natural key: a differently spelled
+		// duplicate of an already-stored link. Drop it, first row wins.
+		var cur string
+		if err := db.QueryRow(`SELECT repo_url FROM git_links WHERE id = ?`, r.id).Scan(&cur); err != nil {
+			return err
+		}
+		if cur != r.norm {
+			if _, err := db.Exec(`DELETE FROM git_links WHERE id = ?`, r.id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

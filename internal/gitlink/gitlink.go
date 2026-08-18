@@ -67,9 +67,8 @@ func git(cwd string, args ...string) (string, error) {
 // is indistinguishable from scp syntax once the scheme is gone, so the port
 // is folded into the path — the same trade-off git's own URL parser makes.
 //
-// Legacy rows written before normalization are NOT backfilled: they keep
-// their raw stored form and only match filters that normalize to exactly
-// that raw string.
+// Legacy rows written before normalization are backfilled by the store
+// schema migration v4.
 func NormalizeRepoURL(u string) string {
 	u = strings.TrimSpace(u)
 	if u == "" {

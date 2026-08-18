@@ -17,16 +17,30 @@
   <div class="cols">
     <section id="transcript" class="transcript"></section>
     <aside class="side">
-      <div class="card" id="task-card" hidden>
-        <h3>同任务的其他会话</h3>
-        <div id="task-siblings"></div>
+      <div class="card" id="task-card">
+        <h3>任务分组</h3>
+        <p class="muted note">同一任务标签的会话互相关联（跨 agent / 跨机器续作同一任务）。</p>
+        <form id="task-form" class="filter-row">
+          <input name="task" placeholder="任务标签（如 payment-refactor）">
+          <button class="btn small" type="submit">保存</button>
+        </form>
+        <button id="rename-task" class="btn small" hidden>重命名整组</button>
+        <a id="task-timeline" class="btn small" hidden>合并时间线</a>
+        <form id="link-session-form" class="filter-row">
+          <input name="peer" placeholder="会话 ID" inputmode="numeric">
+          <button class="btn small" type="submit">关联该会话</button>
+        </form>
+        <div id="siblings-wrap" hidden>
+          <h4>同任务的其他会话</h4>
+          <div id="task-siblings"></div>
+        </div>
       </div>
       <div class="card">
         <h3>Git 关联</h3>
         <div id="links"></div>
         <form id="link-form">
           <input name="repo_url" placeholder="repo url" required>
-          <input name="commit_hash" placeholder="commit hash" required>
+          <input name="commit_hash" placeholder="commit hash（可选，留空表示归入项目）">
           <input name="note" placeholder="备注（可选）">
           <button class="btn" type="submit">添加关联</button>
         </form>

@@ -107,6 +107,7 @@ a.row-title:hover { color: var(--text); text-decoration: none; }
 .row-sub { font-size: 12px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-time { white-space: nowrap; font-size: 12px; color: var(--muted); }
 a.row-time:hover { color: var(--text); text-decoration: none; }
+.row-side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 
 .snippet {
   display: block; margin-top: 6px; padding: 4px 8px;
@@ -127,6 +128,20 @@ a.row-time:hover { color: var(--text); text-decoration: none; }
 .badge.live { color: #8fd6a4; border-color: #3c5a45; }
 .badge.stalled { color: var(--muted); border-color: var(--border); }
 
+/* per-agent badge colors: low-saturation hues from the role palette */
+.badge.agent-kimi-code { color: #7fa7e0; border-color: #3b4f75; }
+.badge.agent-opencode { color: #8fd6a4; border-color: #3c5a45; }
+.badge.agent-zcode { color: #8f86b0; border-color: #46406b; }
+.badge.agent-manual { color: #b08d4f; border-color: #5a4a2f; }
+
+/* list day-group headers (sticky below the topbar) */
+.day-group {
+  position: sticky; top: 48px; z-index: 2;
+  font-size: 12px; color: var(--muted);
+  background: var(--bg);
+  padding: 6px 2px 4px; margin-bottom: 2px;
+}
+
 /* detail toolbar (item 23) */
 .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
 .toolbar input { flex: 1; }
@@ -143,14 +158,31 @@ a.row-time:hover { color: var(--text); text-decoration: none; }
 }
 
 .back { display: inline-block; margin-bottom: 10px; }
+.head-actions { margin-top: 10px; }
 .badge {
   display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 9px;
   background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
   vertical-align: 1px;
 }
 
+/* active-filter chips (list page): .badge extended with a dismiss × */
+#active-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+#active-filters:empty { display: none; }
+.chip { cursor: pointer; }
+.chip:hover { border-color: var(--accent); color: var(--text); }
+.chip .x { margin-left: 5px; color: var(--muted); }
+.chip:hover .x { color: var(--danger); }
+
+/* inline title editor in the detail h2 */
+h2 input { font-size: 18px; font-weight: 400; max-width: 60%; }
+
 .cols { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; }
 .side h3 { margin: 0 0 10px; font-size: 14px; }
+a.badge:hover { color: var(--text); text-decoration: none; border-color: var(--accent); }
+#task-card .note { font-size: 12px; margin: -4px 0 10px; }
+#task-card form { margin-bottom: 8px; }
+#task-card input { flex: 1; min-width: 0; }
+#siblings-wrap h4 { margin: 12px 0 6px; font-size: 13px; }
 #link-form { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .link-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -196,6 +228,10 @@ details.msg pre {
   border-top: 1px solid var(--border);
   max-height: 420px; overflow: auto;
 }
+
+/* task merged-timeline page */
+.msg-head .head-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.task-switch { text-align: center; font-size: 12px; padding: 2px 0; }
 
 .reveal { border-color: var(--ok); margin-bottom: 16px; }
 .reveal code {
