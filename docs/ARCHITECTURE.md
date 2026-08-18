@@ -69,11 +69,15 @@ git_links(id, session_id, repo_url, commit_hash, note, created_by,  -- 'auto'|'m
 ## Schema 迁移
 
 `meta` 表记 `schema_version`；`migrate()` 先跑 v1 基线（`CREATE TABLE IF NOT EXISTS`
-全套，幂等），再按版本号依次应用增量迁移（每步成功后写回版本号）。无版本记录的
-存量 DB 视为 v1（其表结构与基线一致，重跑基线无害）。当前 head 为 v2：
-`sessions` 加 `task TEXT NOT NULL DEFAULT ''` 列 + `(user_id, task)` 索引。
-版本高于二进制的 DB 拒绝打开。当前 head 为 v3：`api_tokens` 加
-`read_only INTEGER NOT NULL DEFAULT 0` 列（只读 token）。
+全套，幂等），再按版本号依次应用增量迁移：每步先跑该版本的 SQL，再跑该版本的
+Go 迁移（`goMigrations` 表，SQL 表达不了的行级逻辑），成功后写回版本号。无版本
+记录的存量 DB 视为 v1（其表结构与基线一致，重跑基线无害）。版本高于二进制的
+DB 拒绝打开。迁移历史：v2 `sessions` 加 `task TEXT NOT NULL DEFAULT ''` 列 +
+`(user_id, task)` 索引；v3 `api_tokens` 加 `read_only INTEGER NOT NULL DEFAULT 0`
+列（只读 token）；v4（首个 Go 迁移）把存量 `sessions.repo_url` /
+`git_links.repo_url` 归一化为 `gitlink.NormalizeRepoURL` 形式（撞
+UNIQUE(session_id, repo_url, commit_hash) 键的重复行按插入语义保留先来者），
+使项目分组与 repo 过滤一致。当前 head 为 v4。
 
 ## 跨 agent 任务关联（task 标签）
 
@@ -88,7 +92,21 @@ session id、跨机器同任务）时，用同一 `task` 标签归组：
 - ingest JSON 的 `"task"` 字段沿用空值不覆盖 upsert（同 title 的 COALESCE
   模式：空不覆盖、非空更新）。
 - 查询：`GET /api/v1/sessions?task=`、`recall search --task`、Web UI 列表
-  task 过滤 + 会话行 task 徽标 + 详情页"同任务的其他会话"（复用列表 API）。
+  task 过滤 + 会话行 task 徽标（链接到同任务视图，`×N` 显示组内会话数，
+  由列表行 `task_count` 提供）+ 详情页"同任务的其他会话"（复用列表 API）。
+- 手动侧：详情页「任务分组」卡片可编辑当前会话的标签
+  （`POST /sessions/{id}/task`，空串清除——与 ingest 的空不覆盖语义不同），
+  或输入另一个会话 ID 把它并入当前组（只有一方有标签时另一方加入，都无则需
+  先设标签）；整组重命名走 `POST /api/v1/tasks/rename {from,to}`（`to` 空串
+  = 解散该组，清除全部成员标签；入口在列表 task 徽标旁的 ✎ 与详情页
+  「重命名整组」按钮）。
+- 合并时间线：`GET /api/v1/tasks/{label}/transcript` 返回组内会话（按
+  started_at 升序，带 message_count）与全部消息按 created_at 交错的聚合
+  时间线（取最近 limit 条、正序返回，默认 2000、上限 5000；每条标注来源
+  `session_id`/`agent`/`session_title`）；Web UI `/task?label=` 页渲染该交错
+  消息流——每条标注来源会话（点击跳该会话详情锚点）、会话切换处（不同会话
+  且间隔 >30 分钟）插分隔行、支持关键词过滤与隐藏工具消息（入口：详情页
+  「任务分组」卡片与列表页 task 过滤激活时的 chip 行）。
 
 ## 摄取协议（增量、幂等）
 
@@ -105,6 +123,7 @@ session id、跨机器同任务）时，用同一 `task` 标签归组：
   "final": false,
   "repo_url": "git@github.com:u/r.git",
   "head_commit": "abc123",
+  "project": "github.com/u/mono",
   "new_commits": [{"repo_url":"…","commit_hash":"…"}],
   "messages": [{"seq": 1, "external_message_id": "…", "role": "user",
                 "content": "…", "tool_name": null, "created_at": "…"}]
@@ -129,13 +148,27 @@ session id、跨机器同任务）时，用同一 `task` 标签归组：
 
 - `POST /api/auth/login` `{username,password}` → session cookie（Web UI 用）；API 一律 Bearer token。
 - `POST /api/auth/logout`（清 cookie）、`GET /api/auth/me`（当前用户，Web UI 路由用）。
-- `GET  /api/v1/sessions?repo=&commit=&agent=&task=&q=&from=&to=&sort=&order=&limit=&offset=` — commit 支持前缀匹配；`repo` 先归一化再匹配 `sessions.repo_url` 或 `git_links.repo_url`；`q` 走 FTS（短于 3 rune 降级 LIKE 子串，命中语义含 ASCII 大小写不敏感），且每行附带至多 3 条命中片段（`snippets:[{seq,text}]`——FTS 路径用 FTS5 `snippet()` 生成，LIKE 路径在 Go 侧围绕首个命中截取；命中词均以 `\x01`/`\x02` 控制符包裹——前端先整体 HTML 转义再替换为高亮标签，内容无法注入 markup，`seq` 供详情页 `#m<seq>` 锚点跳转）；from/to 过滤 started_at；`sort` 取 `updated_at`（默认）或 `started_at`、`order` 取 `desc`（默认）或 `asc`（非法值回退默认）；列表行带 `message_count` 与 `latest_commit`（该会话最近一条 git_links 的 commit_hash）；列表按所选键倒序/正序。
+- `GET  /api/v1/sessions?repo=&commit=&agent=&task=&q=&from=&to=&sort=&order=&limit=&offset=` — commit 支持前缀匹配；`repo` 先归一化再匹配 `sessions.repo_url` 或 `git_links.repo_url`；`q` 走 FTS（短于 3 rune 降级 LIKE 子串，命中语义含 ASCII 大小写不敏感），且每行附带至多 3 条命中片段（`snippets:[{seq,text}]`——FTS 路径用 FTS5 `snippet()` 生成，LIKE 路径在 Go 侧围绕首个命中截取；命中词均以 `\x01`/`\x02` 控制符包裹——前端先整体 HTML 转义再替换为高亮标签，内容无法注入 markup，`seq` 供详情页 `#m<seq>` 锚点跳转）；from/to 过滤 started_at；`sort` 取 `updated_at`（默认）或 `started_at`、`order` 取 `desc`（默认）或 `asc`（非法值回退默认）；列表行带 `message_count`、`latest_commit`（该会话最近一条非空 commit_hash 的 git_links 记录；项目归属型空 hash 关联不算）、`task_count`（同 task 标签的会话数，无标签为 0）与 `linked_repos`（git_links 里的全部 repo，排序去重——主 repo_url 为空的会话也能在列表行显示项目归属）；列表按所选键倒序/正序。
 - `GET  /api/v1/sessions/{id}` — 完整转录（含 messages + git_links）；支持 `from_seq`（排他上界，"加载更早"）与 `limit`（1-5000）分段——无参数时默认全量返回保持兼容；session 对象带 `message_count`。
 - `GET  /api/v1/sessions/{id}/links` — 仅返回该会话的 git_links（关联增删后轻量刷新，不重拉转录）。
 - `DELETE /api/v1/sessions/{id}` — 删除会话（属主隔离），级联删除 messages/git_links（FTS 触发器同步）。
 - `POST /api/v1/prune {before: RFC3339}` — 删除该用户 updated_at 早于 before 的会话（级联同上），返回 `{sessions_deleted}`。
 - `GET  /api/v1/projects` — 项目维度视图：按 repo_url 归组（归一化后的单一规范形自然聚合），每项含 `repo_url`、`session_count`（归属 = 主字段或 git_links 命中，去重计数）、`last_activity`（成员会话最大 updated_at），按 last_activity 倒序；空 repo 不列入。
+- `POST /api/v1/sessions/{id}/task {task}` — 手动设置/清除（空串）任务标签，即 Web UI
+  「关联会话」的底层操作：把多个会话并入同一 task 组（属主隔离，写端点）。
+- `POST /api/v1/tasks/rename {from,to}` — 整组重命名任务标签：把该用户全部
+  `task=from` 的会话改为 `to`（`to` 空串 = 解散该组），返回 `{updated}`（from
+  不存在时 200 + updated:0，不报错；写端点）。
+- `GET  /api/v1/tasks/{label}/transcript?limit=` — 任务组合并时间线：组内会话
+  （started_at 升序，带 `message_count`）+ 全部消息按 created_at 交错聚合，取
+  最近 limit 条、正序返回（默认 2000、上限 5000）；每条 entry 含
+  `session_id/agent/session_title/seq/role/content/tool_name/created_at`（读
+  端点；label 经 PathUnescape，空格/斜杠等字符可用）。
+- `POST /api/v1/sessions/{id}/title {title}` — 会话重命名（`title` 空串允许，列表
+  显示兜底"(无标题)"），返回更新后的会话（属主隔离，写端点）。
 - `POST /api/v1/sessions/{id}/links` / `DELETE /api/v1/links/{id}` — 手动关联管理。
+  `commit_hash` 可省略：空 hash 表示「会话归属该项目」（从未提交过 git 的子进程工作），
+  计入项目归组与 repo 过滤，但不产生 `latest_commit`、不匹配 commit 过滤。
 - 管理：`POST /api/v1/users` + `GET /api/v1/users`（仅 admin）、`POST /api/v1/tokens`、`GET /api/v1/tokens`、`DELETE /api/v1/tokens/{id}`。
 
 ## CLI
@@ -197,6 +230,17 @@ last_error）。hook 脚本定位 `recall` 二进制时 PATH 之外回退到
 
 `collect`/`ingest` 执行时：在 `cwd` 下 `git remote get-url origin` 得 repo_url；用 state 里记录的上次 HEAD 与当前 HEAD 求 `git rev-list old..new`，作为 `new_commits` 上报；首次无上次 HEAD 时只报 `head_commit`。拿不到 git 信息静默跳过（允许手动补关联）。
 
+**ingest enrichment**：`recall ingest` 的发送方（opencode 插件、手工 JSON）只带
+`cwd`、自身不做 git 探测，入库前由 CLI 统一补空字段（`collect.EnrichPayload`，
+显式提供的字段一律不覆盖）：`task` 取 `RECALL_TASK_ID` env；`repo_url` 为空时跑
+`gitlink.Detect`（lastHead 取 state.json，opencode 路径由此也能上报 commit 区间）；
+再从 `cwd` 向上找 `.recall.toml` 标记文件（`project = "host/owner/repo"`，沿用
+归一化 repo 命名空间，可提交进 git 跨机器/worktree 共享）——git 无结果时它是
+项目归属兜底，与探测到的 repo 不同时它是跨仓库逻辑项目的归属。`collect.Run`
+同样带 marker 探测。服务端语义：`repo_url` 为空时用 `project` 回填；`project`
+与 repo 不同则额外写一条空 `commit_hash` 的 `git_links` 归属行
+（`created_by='auto'`，分组/过滤语义同手动 project-only link）。
+
 **repo_url 归一化**：同一 repo 的不同拼写（scp `git@host:o/r.git`、`https://`、
 `ssh://git@…`、带/不带 `.git`、尾斜杠、host 大小写）统一折叠为
 `host/owner/repo`（host 小写，路径大小写保持）。归一化在三层生效：
@@ -240,7 +284,12 @@ last_error）。hook 脚本定位 `recall` 二进制时 PATH 之外回退到
   （`X-Forwarded-Proto`/`X-Forwarded-Host`，默认 `http://<Host>`）。
   脚本校验 Linux/x86_64，`curl` 下载 `/dl/recall` 到 `~/.local/bin`，
   再 `exec recall install --server <推导URL> --token <参数> --yes`；缺 `--token` 非零退出。
-- `GET /dl/recall`（不鉴权）：流式返回 `/proc/self/exe`（即服务端二进制本身），读不到时 500。
+- `GET /dl/recall`（不鉴权）：流式返回服务端二进制本身。启动时打开
+  `/proc/self/exe`（失败再退 `os.Executable()`）并保持 fd——inode 被 fd 钉住，
+  启动后替换/删除磁盘上的二进制不影响下载；启动打开失败则记日志并按请求惰性重试，
+  仍读不到才 500。响应走 `http.ServeContent`（支持 Range/断点续传）。
+  注意：仅执行权限（如 mode 0111）的二进制能正常启动但下载必然 500——
+  进程需要能**读**自己的 exe；fnOS Dockerfile 用 `RUN chmod 0755` 强制保证。
 - 三份适配器文件（kimi/zcode hook、opencode 插件）由仓库根 `assets.go` 的
   `go:embed` 打进二进制，`install` 释放到 `~/.local/bin`（0755）与
   `~/.config/opencode/plugins/`；adapters/ 是唯一真源，不存在第二份逻辑。
@@ -265,7 +314,8 @@ last_error）。hook 脚本定位 `recall` 二进制时 PATH 之外回退到
 offset 双向同步进 URL querystring——刷新/收藏/分享不丢状态，详情页"返回列表"经
 sessionStorage 恢复同一状态；列表行带 task 徽标、消息数、最近 commit 短 hash、
 liveness 徽标——`is_final=false` 按 updated_at 分档 24h 内"进行中"/超期"停滞"；
-时间列用相对时间 + title 悬浮绝对时间；`q` 命中时行下展示至多 3 条命中片段——命中词
+时间列用相对时间 + title 悬浮绝对时间；过滤表单下常驻"当前过滤"chips——每个已设
+条件一枚（点击 × 清除单项，尾部"清空全部"重置表单），无过滤时隐藏；`q` 命中时行下展示至多 3 条命中片段——命中词
 高亮，点击直达详情页对应消息锚点 `#m<seq>`；屏幕上有"进行中"会话时每 60s 静默重拉
 一次列表，不打断输入）；项目视图（`/projects`：repo 分组列表 → 点击进该项目的会话
 时间线 `/?repo=X&sort=started_at&order=asc`）；会话详情（工具栏：消息内关键词过滤
@@ -273,10 +323,15 @@ liveness 徽标——`is_final=false` 按 updated_at 分档 24h 内"进行中"/�
 一键隐藏工具消息、"复制为 markdown"——格式与 `recall context` 单会话分节一致，
 含 tool_result 超 2000 rune 截中部；长会话分批渲染：先渲染最近 500 条，顶部
 "加载更早"按 `from_seq` 向前翻，深链锚点落在未加载区时自动补翻；完整转录渲染，
-每条消息带 `id="m<seq>"` 锚点、滚动定位 + 闪烁提示；git 关联展示/增删——repo 输入框
-预填会话主 repo、commit 输入框接受 GitHub commit URL 自动解析 hash、刷新只拉
-`/links` 轻端点；同任务会话列表；锚点 URL 可直接复制分享）；token 管理页；
-admin 用户管理页。
+每条消息带 `id="m<seq>"` 锚点、滚动定位 + 闪烁提示；头部删除会话（级联，确认后
+跳回列表），标题旁 ✎ 行内编辑重命名（Enter 保存 / Esc 取消，空标题允许）；「任务分组」卡片：编辑 task 标签、按会话 ID 把另一会话并入同组、
+同任务会话列表；git 关联展示/增删——repo 输入框
+预填会话主 repo、commit 可留空表示仅归入项目（行内显示「仅项目关联」徽标）、
+  commit 输入框接受 GitHub commit URL 自动解析 hash、刷新只拉
+  `/links` 轻端点；锚点 URL 可直接复制分享）；任务组合并时间线（`/task?label=`：
+  组内全部消息按时间交错渲染，每条标注来源会话/agent——点击跳该会话详情锚点，
+  会话切换处显示分隔行，工具栏支持关键词过滤与隐藏工具消息）；token 管理页（含一键部署命令卡片，
+  创建 token 后自动填入明文）；admin 用户管理页。
 
 ## 路线图（本版不做）
 

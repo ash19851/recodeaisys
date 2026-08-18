@@ -229,7 +229,10 @@ func (s *Store) Ingest(ctx context.Context, in IngestInput) (sessionID int64, st
 
 	now := nowRFC3339()
 	for _, l := range in.Links {
-		if l.RepoURL == "" || l.CommitHash == "" {
+		// CommitHash may be empty: a commit-less link marks logical-project
+		// membership (marker-file association), like a manual project-only
+		// link but with created_by 'auto'.
+		if l.RepoURL == "" {
 			continue
 		}
 		if _, err = tx.Exec(

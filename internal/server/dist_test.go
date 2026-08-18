@@ -85,6 +85,28 @@ func TestDownloadBinary(t *testing.T) {
 	}
 }
 
+// When the startup capture failed (selfExe == nil), the handler retries
+// lazily instead of failing every request.
+func TestDownloadBinaryLazyFallback(t *testing.T) {
+	e := newEnv(t)
+	e.srv.selfExe, e.srv.selfSize = nil, 0
+	resp, err := e.ts.Client().Get(e.ts.URL + "/dl/recall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if _, err := os.Open("/proc/self/exe"); err != nil {
+		t.Skip("/proc/self/exe unavailable")
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	if len(got) < 4 || got[0] != 0x7f || got[1] != 'E' {
+		t.Errorf("not an ELF payload")
+	}
+}
+
 // The r.Host fallback is requester-controlled and goes through the same
 // validation as the proxy-derived value: quotes/whitespace never reach the
 // generated shell script.

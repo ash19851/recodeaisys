@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -35,6 +36,8 @@ type Session struct {
 	IsFinal           bool
 	LatestCommit      string    // most recent git_links commit_hash (by created_at)
 	MessageCount      int64     // messages of this session
+	TaskCount         int64     // sessions sharing this task label (list view; 0 when task is empty)
+	LinkedRepos       []string  // repos named by git_links (list view); may extend beyond RepoURL
 	Snippets          []Snippet // FTS match excerpts; only set when Query != ""
 }
 
@@ -53,7 +56,8 @@ type SessionUpsert struct {
 	Final             bool
 }
 
-// LinkInput is a repo/commit pair reported by ingest.
+// LinkInput is a repo/commit pair reported by ingest. CommitHash may be
+// empty: a commit-less link marks logical-project membership only.
 type LinkInput struct {
 	RepoURL    string
 	CommitHash string
@@ -211,8 +215,9 @@ func (s *Store) ListSessions(f SessionFilter) ([]*Session, int, error) {
 	}
 
 	listSQL := `SELECT DISTINCT s.id, s.user_id, s.agent, s.external_session_id, s.title, s.cwd, s.repo_url, s.task, s.started_at, s.updated_at, s.is_final,
-		COALESCE((SELECT gl.commit_hash FROM git_links gl WHERE gl.session_id = s.id ORDER BY gl.created_at DESC, gl.id DESC LIMIT 1), ''),
-		(SELECT COUNT(*) FROM messages mc WHERE mc.session_id = s.id)` +
+		COALESCE((SELECT gl.commit_hash FROM git_links gl WHERE gl.session_id = s.id AND gl.commit_hash <> '' ORDER BY gl.created_at DESC, gl.id DESC LIMIT 1), ''),
+		(SELECT COUNT(*) FROM messages mc WHERE mc.session_id = s.id),
+		(SELECT COUNT(*) FROM sessions st WHERE st.user_id = s.user_id AND st.task = s.task AND s.task <> '')` +
 		sb.String() + ` ` + orderClause(f) + ` LIMIT ? OFFSET ?`
 	rows, err := s.db.Query(listSQL, append(args, f.Limit, f.Offset)...)
 	if err != nil {
@@ -223,7 +228,7 @@ func (s *Store) ListSessions(f SessionFilter) ([]*Session, int, error) {
 	for rows.Next() {
 		var v Session
 		if err := rows.Scan(&v.ID, &v.UserID, &v.Agent, &v.ExternalSessionID, &v.Title, &v.Cwd,
-			&v.RepoURL, &v.Task, &v.StartedAt, &v.UpdatedAt, &v.IsFinal, &v.LatestCommit, &v.MessageCount); err != nil {
+			&v.RepoURL, &v.Task, &v.StartedAt, &v.UpdatedAt, &v.IsFinal, &v.LatestCommit, &v.MessageCount, &v.TaskCount); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, &v)
@@ -231,12 +236,70 @@ func (s *Store) ListSessions(f SessionFilter) ([]*Session, int, error) {
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	if len(out) > 0 {
+		if err := s.fillLinkedRepos(out); err != nil {
+			return nil, 0, err
+		}
+	}
 	if f.Query != "" && len(out) > 0 {
 		if err := s.fillSnippets(out, f.Query); err != nil {
 			return nil, 0, err
 		}
 	}
 	return out, total, nil
+}
+
+// fillLinkedRepos attaches the repos named by each session's git_links
+// (sorted, deduped) so list rows can show project membership that lives
+// only in git_links — e.g. manual project-only links on sessions whose
+// main repo_url is empty.
+func (s *Store) fillLinkedRepos(sessions []*Session) error {
+	ids := make([]int64, len(sessions))
+	byID := make(map[int64]*Session, len(sessions))
+	for i, sess := range sessions {
+		ids[i] = sess.ID
+		byID[sess.ID] = sess
+	}
+	var sb strings.Builder
+	sb.WriteString(`SELECT session_id, repo_url FROM git_links WHERE repo_url <> '' AND session_id IN (`)
+	args := make([]any, 0, len(ids))
+	for i, id := range ids {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('?')
+		args = append(args, id)
+	}
+	sb.WriteByte(')')
+	rows, err := s.db.Query(sb.String(), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := make(map[int64]map[string]bool, len(sessions))
+	for rows.Next() {
+		var sid int64
+		var repo string
+		if err := rows.Scan(&sid, &repo); err != nil {
+			return err
+		}
+		if seen[sid] == nil {
+			seen[sid] = map[string]bool{}
+		}
+		if seen[sid][repo] {
+			continue
+		}
+		seen[sid][repo] = true
+		sess := byID[sid]
+		sess.LinkedRepos = append(sess.LinkedRepos, repo)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, sess := range sessions {
+		sort.Strings(sess.LinkedRepos)
+	}
+	return nil
 }
 
 // fillSnippets attaches up to three match excerpts to each session. The
@@ -378,6 +441,148 @@ func likeSnippet(content, query string) (string, bool) {
 		post = "…"
 	}
 	return pre + content[start:i] + "\x01" + content[i:hitEnd] + "\x02" + content[hitEnd:end] + post, true
+}
+
+// SetSessionTask sets (or clears, when task is empty) the task label of a
+// session owned by userID — the manual side of task grouping, used by the
+// web UI to link sessions together. Returns ErrNotFound when the session
+// does not exist or belongs to another user.
+func (s *Store) SetSessionTask(id, userID int64, task string) error {
+	res, err := s.db.Exec(`UPDATE sessions SET task = ? WHERE id = ? AND user_id = ?`, task, id, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RenameTask renames a task label across the user's sessions and returns
+// how many rows changed. An empty `to` clears the label — the group is
+// dissolved, every member loses its tag. A missing `from` is not an error
+// (0 rows changed).
+func (s *Store) RenameTask(userID int64, from, to string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE sessions SET task = ? WHERE user_id = ? AND task = ?`, to, userID, from)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetSessionTitle sets the title of a session owned by userID (empty is
+// allowed — the UI falls back to "(无标题)"). Returns ErrNotFound when the
+// session does not exist or belongs to another user.
+func (s *Store) SetSessionTitle(id, userID int64, title string) error {
+	res, err := s.db.Exec(`UPDATE sessions SET title = ? WHERE id = ? AND user_id = ?`, title, id, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// TaskEntry is one message of a task group's merged timeline, carrying the
+// session (id, agent, title) it came from.
+type TaskEntry struct {
+	Message
+	SessionID    int64
+	Agent        string
+	SessionTitle string
+}
+
+const (
+	taskTranscriptDefaultLimit = 2000
+	taskTranscriptMaxLimit     = 5000
+)
+
+// ListTaskTranscript returns a task group's sessions (started_at ascending,
+// message counts filled — the timeline legend) and its merged transcript:
+// the most recent `limit` messages across all member sessions by created_at,
+// delivered oldest-first (newest-first from SQL, reversed in Go). limit
+// defaults to 2000 and caps at 5000.
+func (s *Store) ListTaskTranscript(userID int64, task string, limit int) ([]*Session, []*TaskEntry, error) {
+	if limit <= 0 {
+		limit = taskTranscriptDefaultLimit
+	}
+	if limit > taskTranscriptMaxLimit {
+		limit = taskTranscriptMaxLimit
+	}
+	sessions, err := s.listTaskSessions(userID, task)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := s.db.Query(`
+		SELECT m.session_id, s.agent, s.title, m.seq, m.external_message_id, m.role, m.content, m.tool_name, m.created_at
+		FROM messages m JOIN sessions s ON s.id = m.session_id
+		WHERE s.user_id = ? AND s.task = ?
+		ORDER BY m.created_at DESC, m.id DESC
+		LIMIT ?`, userID, task, limit)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list task transcript: %w", err)
+	}
+	defer rows.Close()
+	var entries []*TaskEntry
+	for rows.Next() {
+		var e TaskEntry
+		var extID, tool sql.NullString
+		if err := rows.Scan(&e.SessionID, &e.Agent, &e.SessionTitle, &e.Seq,
+			&extID, &e.Role, &e.Content, &tool, &e.CreatedAt); err != nil {
+			return nil, nil, err
+		}
+		if extID.Valid {
+			v := extID.String
+			e.ExternalMessageID = &v
+		}
+		if tool.Valid {
+			v := tool.String
+			e.ToolName = &v
+		}
+		entries = append(entries, &e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	// SQL delivers newest-first; the timeline renders oldest-first.
+	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+	return sessions, entries, nil
+}
+
+// listTaskSessions returns the sessions carrying a task label, oldest
+// started first.
+func (s *Store) listTaskSessions(userID int64, task string) ([]*Session, error) {
+	rows, err := s.db.Query(`
+		SELECT id, user_id, agent, external_session_id, title, cwd, repo_url, task, started_at, updated_at, is_final,
+			(SELECT COUNT(*) FROM messages mc WHERE mc.session_id = sessions.id)
+		FROM sessions
+		WHERE user_id = ? AND task = ?
+		ORDER BY started_at ASC, id ASC`, userID, task)
+	if err != nil {
+		return nil, fmt.Errorf("list task sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []*Session
+	for rows.Next() {
+		var v Session
+		if err := rows.Scan(&v.ID, &v.UserID, &v.Agent, &v.ExternalSessionID, &v.Title, &v.Cwd,
+			&v.RepoURL, &v.Task, &v.StartedAt, &v.UpdatedAt, &v.IsFinal, &v.MessageCount); err != nil {
+			return nil, err
+		}
+		out = append(out, &v)
+	}
+	return out, rows.Err()
 }
 
 // DeleteSession removes a session owned by userID together with all its

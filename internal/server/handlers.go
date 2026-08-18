@@ -3,6 +3,7 @@ package server
 import (
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -30,6 +31,8 @@ type sessionJSON struct {
 	IsFinal           bool   `json:"is_final"`
 	MessageCount      int64  `json:"message_count"`
 	LatestCommit      string `json:"latest_commit,omitempty"`
+	TaskCount         int64  `json:"task_count,omitempty"`
+	LinkedRepos       []string `json:"linked_repos,omitempty"`
 	Snippets          []snippetJSON `json:"snippets,omitempty"`
 }
 
@@ -64,7 +67,8 @@ func toSessionJSON(s *store.Session) sessionJSON {
 		ID: s.ID, Agent: s.Agent, ExternalSessionID: s.ExternalSessionID,
 		Title: s.Title, Cwd: s.Cwd, RepoURL: s.RepoURL, Task: s.Task,
 		StartedAt: s.StartedAt, UpdatedAt: s.UpdatedAt, IsFinal: s.IsFinal,
-		MessageCount: s.MessageCount, LatestCommit: s.LatestCommit,
+		MessageCount: s.MessageCount, LatestCommit: s.LatestCommit, TaskCount: s.TaskCount,
+		LinkedRepos: s.LinkedRepos,
 	}
 	for _, sn := range s.Snippets {
 		out.Snippets = append(out.Snippets, snippetJSON{Seq: sn.Seq, Text: sn.Text})
@@ -170,7 +174,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		Final             bool   `json:"final"`
 		RepoURL           string `json:"repo_url"`
 		HeadCommit        string `json:"head_commit"`
-		NewCommits        []struct {
+		// Project comes from a .recall.toml marker (see collect.EnrichPayload):
+		// it backs repo_url when empty, and otherwise adds a commit-less
+		// git_links membership row for logical projects spanning repos.
+		Project   string `json:"project"`
+		NewCommits []struct {
 			RepoURL    string `json:"repo_url"`
 			CommitHash string `json:"commit_hash"`
 		} `json:"new_commits"`
@@ -205,6 +213,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	repo := req.RepoURL
+	if repo == "" {
+		repo = req.Project
+	}
 	in := store.IngestInput{
 		Session: store.SessionUpsert{
 			UserID:            u.ID,
@@ -212,14 +224,18 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			ExternalSessionID: req.ExternalSessionID,
 			Title:             req.Title,
 			Cwd:               req.Cwd,
-			RepoURL:           req.RepoURL,
+			RepoURL:           repo,
 			Task:              req.Task,
 			StartedAt:         req.StartedAt,
 			Final:             req.Final,
 		},
 	}
-	if req.RepoURL != "" && req.HeadCommit != "" {
-		in.Links = append(in.Links, store.LinkInput{RepoURL: req.RepoURL, CommitHash: req.HeadCommit})
+	if repo != "" && req.HeadCommit != "" {
+		in.Links = append(in.Links, store.LinkInput{RepoURL: repo, CommitHash: req.HeadCommit})
+	}
+	if req.Project != "" && req.Project != repo {
+		// Commit-less link: logical-project membership only.
+		in.Links = append(in.Links, store.LinkInput{RepoURL: req.Project})
 	}
 	for _, c := range req.NewCommits {
 		if c.RepoURL == "" || c.CommitHash == "" {
@@ -396,6 +412,144 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSetTask serves POST /api/v1/sessions/{id}/task {task}: the manual
+// side of task grouping — link sessions together by giving them the same
+// label, or unlink by clearing it (empty string, unlike ingest upsert where
+// empty never overwrites).
+func (s *Server) handleSetTask(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	var req struct {
+		Task string `json:"task"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.st.SetSessionTask(id, u.ID, req.Task); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "update failed")
+		return
+	}
+	sess, err := s.st.GetSession(id, u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": toSessionJSON(sess)})
+}
+
+// handleRenameTask serves POST /api/v1/tasks/rename {from, to}: renames a
+// task label across the caller's sessions (empty `to` dissolves the group —
+// every member's label is cleared). A missing `from` is not an error: the
+// response reports updated=0.
+func (s *Server) handleRenameTask(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	var req struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.From == "" {
+		writeError(w, http.StatusBadRequest, "from is required")
+		return
+	}
+	n, err := s.st.RenameTask(u.ID, req.From, req.To)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "rename failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": n})
+}
+
+type taskEntryJSON struct {
+	SessionID    int64   `json:"session_id"`
+	Agent        string  `json:"agent"`
+	SessionTitle string  `json:"session_title"`
+	Seq          int64   `json:"seq"`
+	Role         string  `json:"role"`
+	Content      string  `json:"content"`
+	ToolName     *string `json:"tool_name"`
+	CreatedAt    string  `json:"created_at"`
+}
+
+// handleTaskTranscript serves GET /api/v1/tasks/{label}/transcript: the
+// group's sessions plus all its messages merged into one cross-session
+// timeline (read endpoint). The label arrives percent-encoded in the path
+// and is unescaped here so spaces/slashes ride along.
+func (s *Server) handleTaskTranscript(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	label, err := url.PathUnescape(r.PathValue("label"))
+	if err != nil || label == "" {
+		writeError(w, http.StatusBadRequest, "invalid task label")
+		return
+	}
+	limit := 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		limit = n
+	}
+	sessions, entries, err := s.st.ListTaskTranscript(u.ID, label, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	sessionsOut := make([]sessionJSON, 0, len(sessions))
+	for _, sess := range sessions {
+		sessionsOut = append(sessionsOut, toSessionJSON(sess))
+	}
+	entriesOut := make([]taskEntryJSON, 0, len(entries))
+	for _, e := range entries {
+		entriesOut = append(entriesOut, taskEntryJSON{
+			SessionID: e.SessionID, Agent: e.Agent, SessionTitle: e.SessionTitle,
+			Seq: e.Seq, Role: e.Role, Content: e.Content, ToolName: e.ToolName, CreatedAt: e.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessionsOut, "entries": entriesOut})
+}
+
+// handleSetTitle serves POST /api/v1/sessions/{id}/title {title}: renames
+// the session (empty title allowed — the list shows "(无标题)"); same shape
+// as handleSetTask.
+func (s *Server) handleSetTitle(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	var req struct {
+		Title string `json:"title"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.st.SetSessionTitle(id, u.ID, req.Title); isNotFound(err) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "update failed")
+		return
+	}
+	sess, err := s.st.GetSession(id, u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": toSessionJSON(sess)})
+}
+
 // handleDeleteSession serves DELETE /api/v1/sessions/{id}: removes the
 // session and all its messages/links (retention management, item 15).
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
@@ -494,8 +648,12 @@ func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.RepoURL == "" || req.CommitHash == "" {
-		writeError(w, http.StatusBadRequest, "repo_url and commit_hash are required")
+	// commit_hash is optional: an empty hash means "this session belongs to
+	// the project" — manual grouping for work that was never committed
+	// (e.g. a subprocess scratch dir). Such links count for project
+	// membership and the repo filter but never match commit filters.
+	if req.RepoURL == "" {
+		writeError(w, http.StatusBadRequest, "repo_url is required")
 		return
 	}
 	link, created, err := s.st.AddGitLink(id, req.RepoURL, req.CommitHash, req.Note, "manual")

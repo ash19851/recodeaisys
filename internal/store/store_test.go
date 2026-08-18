@@ -52,8 +52,8 @@ func TestMigrateTaskColumn(t *testing.T) {
 			t.Errorf("task column = dflt %v notnull %d, want NOT NULL DEFAULT ''", dflt.String, notnull)
 		}
 		v, err := s.GetMeta("schema_version")
-		if err != nil || v != "3" {
-			t.Errorf("schema_version = %q err=%v, want 3", v, err)
+		if err != nil || v != "4" {
+			t.Errorf("schema_version = %q err=%v, want 4", v, err)
 		}
 		// v3: api_tokens.read_only exists with default 0.
 		var dflt2 sql.NullString
@@ -142,6 +142,148 @@ func TestMigrateTaskColumn(t *testing.T) {
 			t.Error("database newer than binary must be rejected")
 		}
 	})
+}
+
+// v4 backfills repo URL normalization over rows written by pre-normalization
+// binaries: raw spellings in sessions/git_links are rewritten in place,
+// git_links duplicates that collide on the natural key after normalization
+// are dropped (first row wins, like insert-time ON CONFLICT DO NOTHING), and
+// project drill-in (ListProjects vs repo-filtered ListSessions) agrees.
+func TestMigrateV4NormalizeLegacyRepoURLs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v3.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := mustUser(t, s, "alice")
+
+	// Wind the schema back to v3 and seed rows as an old binary wrote
+	// them: raw repo spellings in both tables.
+	if err := s.SetMeta("schema_version", "3"); err != nil {
+		t.Fatal(err)
+	}
+	seed := []struct{ ext, repo string }{
+		{"s1", "git@example.com:a/r.git"}, // raw, normalizes
+		{"s2", "https://Example.com/a/r"}, // raw, same normalized repo as s1
+		{"s3", "example.org/b/r"},         // already normalized: untouched
+		{"s4", ""},                        // no repo: untouched
+	}
+	ids := map[string]int64{}
+	for _, r := range seed {
+		res, err := s.db.Exec(
+			`INSERT INTO sessions(user_id, agent, external_session_id, repo_url, started_at, updated_at)
+			 VALUES(?, 'kimi-code', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			u.ID, r.ext, r.repo)
+		if err != nil {
+			t.Fatalf("seed session %s: %v", r.ext, err)
+		}
+		id, _ := res.LastInsertId()
+		ids[r.ext] = id
+	}
+	for _, l := range []struct {
+		ext    string
+		repo   string
+		commit string
+	}{
+		{"s1", "git@example.com:a/r.git", "c1"},     // raw → normalized
+		{"s1", "https://Example.com/a/r.git", "c1"}, // folds onto the row above: duplicate dropped
+		{"s1", "example.com/a/r", "c2"},             // already normalized: untouched
+		{"s2", "git@example.com:other/r.git", "c3"}, // raw, no collision
+	} {
+		if _, err := s.db.Exec(
+			`INSERT INTO git_links(session_id, repo_url, commit_hash, created_by, created_at)
+			 VALUES(?, ?, ?, 'auto', '2026-01-01T00:00:00Z')`, ids[l.ext], l.repo, l.commit); err != nil {
+			t.Fatalf("seed link %s %s: %v", l.repo, l.commit, err)
+		}
+	}
+	s.Close()
+
+	openMigrated := func(t *testing.T) *Store {
+		t.Helper()
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("reopen with v4 migration: %v", err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+	s2 := openMigrated(t)
+	if v, err := s2.GetMeta("schema_version"); err != nil || v != "4" {
+		t.Fatalf("schema_version = %q err=%v, want 4", v, err)
+	}
+
+	// sessions.repo_url normalized; already-normalized and empty rows untouched.
+	for ext, want := range map[string]string{
+		"s1": "example.com/a/r",
+		"s2": "example.com/a/r",
+		"s3": "example.org/b/r",
+		"s4": "",
+	} {
+		var got string
+		if err := s2.db.QueryRow(
+			`SELECT repo_url FROM sessions WHERE external_session_id = ?`, ext).Scan(&got); err != nil || got != want {
+			t.Errorf("session %s repo_url = %q err=%v, want %q", ext, got, err, want)
+		}
+	}
+
+	// git_links: raw spellings rewritten, colliding duplicate dropped
+	// (first row kept), already-normalized rows untouched.
+	type link struct {
+		repo, commit string
+	}
+	var gotLinks []link
+	rows, err := s2.db.Query(`SELECT repo_url, commit_hash FROM git_links ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var l link
+		if err := rows.Scan(&l.repo, &l.commit); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		gotLinks = append(gotLinks, l)
+	}
+	rows.Close()
+	wantLinks := []link{
+		{"example.com/a/r", "c1"},
+		{"example.com/a/r", "c2"},
+		{"example.com/other/r", "c3"},
+	}
+	if fmt.Sprint(gotLinks) != fmt.Sprint(wantLinks) {
+		t.Errorf("git_links = %v, want %v", gotLinks, wantLinks)
+	}
+
+	// The bug this fixes: project drill-in finds the sessions again, with
+	// raw filter input normalized on the query side too.
+	projects, err := s2.ListProjects(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projects) != 3 {
+		t.Fatalf("got %d projects, want 3: %+v", len(projects), projects)
+	}
+	for _, p := range projects {
+		got, total, err := s2.ListSessions(SessionFilter{UserID: u.ID, Repo: p.RepoURL})
+		if err != nil || total != p.SessionCount || len(got) != p.SessionCount {
+			t.Errorf("project %s: sessions total=%d rows=%d err=%v, want %d",
+				p.RepoURL, total, len(got), err, p.SessionCount)
+		}
+	}
+	if got, total, _ := s2.ListSessions(SessionFilter{UserID: u.ID, Repo: "git@example.com:a/r.git"}); total != 2 || len(got) != 2 {
+		t.Errorf("raw repo filter after migration: total=%d rows=%d, want 2 (s1+s2)", total, len(got))
+	}
+
+	// Idempotent: re-opening the migrated database changes nothing.
+	s3 := openMigrated(t)
+	got, total, err := s3.ListSessions(SessionFilter{UserID: u.ID, Repo: "example.com/a/r"})
+	if err != nil || total != 2 || len(got) != 2 {
+		t.Errorf("after re-run: total=%d rows=%d err=%v, want 2", total, len(got), err)
+	}
+	var nLinks int
+	if err := s3.db.QueryRow(`SELECT COUNT(*) FROM git_links`).Scan(&nLinks); err != nil || nLinks != 3 {
+		t.Errorf("re-run changed git_links: n=%d err=%v, want 3", nLinks, err)
+	}
 }
 
 // Task follows the same upsert semantics as title: empty never overwrites,
@@ -1050,6 +1192,41 @@ func TestIngestAtomicAndIdempotent(t *testing.T) {
 	}
 }
 
+// Ingest accepts commit-less links: they mark logical-project membership
+// (marker-file association) with created_by 'auto', idempotently.
+func TestIngestCommitlessProjectLink(t *testing.T) {
+	s := testStore(t)
+	u := mustUser(t, s, "alice")
+	in := IngestInput{
+		Session:  SessionUpsert{UserID: u.ID, Agent: "opencode", ExternalSessionID: "s1"},
+		Links:    []LinkInput{{RepoURL: "git@X.com:mono/main.git"}},
+		Messages: []Message{{Seq: 1, Role: "user", Content: "m1"}},
+	}
+	sid, _, err := s.Ingest(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := s.ListGitLinks(sid)
+	if err != nil || len(links) != 1 {
+		t.Fatalf("links = %+v err=%v", links, err)
+	}
+	if links[0].RepoURL != "x.com/mono/main" || links[0].CommitHash != "" || links[0].CreatedBy != "auto" {
+		t.Errorf("link = %+v, want normalized repo, empty hash, auto", links[0])
+	}
+	// Re-ingest stays idempotent.
+	if _, _, err := s.Ingest(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if links, _ := s.ListGitLinks(sid); len(links) != 1 {
+		t.Fatalf("after re-ingest: %d links, want 1", len(links))
+	}
+	// The session counts toward the project.
+	projects, err := s.ListProjects(u.ID)
+	if err != nil || len(projects) != 1 || projects[0].RepoURL != "x.com/mono/main" {
+		t.Fatalf("projects = %+v err=%v", projects, err)
+	}
+}
+
 func TestGitLinkDedupAndOwnership(t *testing.T) {
 	s := testStore(t)
 	u1 := mustUser(t, s, "alice")
@@ -1246,5 +1423,334 @@ func TestTimestampsNormalizedToUTC(t *testing.T) {
 	_, total, err := s.ListSessions(SessionFilter{UserID: u.ID, From: "2026-06-01T00:00:00Z", To: "2026-06-01T00:00:00Z"})
 	if err != nil || total != 1 {
 		t.Fatalf("time filter on normalized ts: total=%d err=%v", total, err)
+	}
+}
+
+// SetSessionTask is the manual side of task grouping: set, change and clear
+// a session's task label; ownership is enforced.
+func TestSetSessionTask(t *testing.T) {
+	s := testStore(t)
+	u1 := mustUser(t, s, "alice")
+	u2 := mustUser(t, s, "bob")
+	sid, err := s.UpsertSession(SessionUpsert{UserID: u1.ID, Agent: "kimi-code", ExternalSessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.SetSessionTask(sid, u1.ID, "payment"); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := s.GetSession(sid, u1.ID)
+	if sess.Task != "payment" {
+		t.Errorf("task = %q, want payment", sess.Task)
+	}
+	// Clearing with "" works (unlike ingest upsert, where empty never
+	// overwrites).
+	if err := s.SetSessionTask(sid, u1.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = s.GetSession(sid, u1.ID)
+	if sess.Task != "" {
+		t.Errorf("task = %q, want cleared", sess.Task)
+	}
+	if err := s.SetSessionTask(sid, u2.ID, "x"); err != ErrNotFound {
+		t.Errorf("other user's session: want ErrNotFound, got %v", err)
+	}
+	if err := s.SetSessionTask(999999, u1.ID, "x"); err != ErrNotFound {
+		t.Errorf("missing session: want ErrNotFound, got %v", err)
+	}
+}
+
+// RenameTask relabels every session of the user carrying `from` (empty `to`
+// dissolves the group), reports the affected row count and leaves other
+// users' groups untouched; a missing `from` is a 0-row no-op.
+func TestRenameTask(t *testing.T) {
+	s := testStore(t)
+	u1 := mustUser(t, s, "alice")
+	u2 := mustUser(t, s, "bob")
+	mk := func(u int64, ext, task string) int64 {
+		id, err := s.UpsertSession(SessionUpsert{UserID: u, Agent: "kimi-code", ExternalSessionID: ext, Task: task})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a1 := mk(u1.ID, "a1", "t1")
+	a2 := mk(u1.ID, "a2", "t1")
+	a3 := mk(u1.ID, "a3", "t2")
+	b1 := mk(u2.ID, "b1", "t1")
+
+	taskOf := func(id int64) string {
+		sess, err := s.GetSession(id, u1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess.Task
+	}
+
+	// Rename merges the two groups into one.
+	n, err := s.RenameTask(u1.ID, "t1", "t2")
+	if err != nil || n != 2 {
+		t.Fatalf("rename: n=%d err=%v, want 2", n, err)
+	}
+	for _, id := range []int64{a1, a2, a3} {
+		if got := taskOf(id); got != "t2" {
+			t.Errorf("session %d task = %q, want t2", id, got)
+		}
+	}
+	// Other users' data is isolated.
+	if got, _ := s.GetSession(b1, u2.ID); got.Task != "t1" {
+		t.Errorf("bob's task = %q, want untouched t1", got.Task)
+	}
+	// Dissolve with to="": the whole group loses its label.
+	n, err = s.RenameTask(u1.ID, "t2", "")
+	if err != nil || n != 3 {
+		t.Fatalf("dissolve: n=%d err=%v, want 3", n, err)
+	}
+	for _, id := range []int64{a1, a2, a3} {
+		if got := taskOf(id); got != "" {
+			t.Errorf("session %d task = %q, want cleared", id, got)
+		}
+	}
+	// Missing label: 0 rows, no error.
+	if n, err = s.RenameTask(u1.ID, "missing", "x"); err != nil || n != 0 {
+		t.Errorf("missing label: n=%d err=%v, want 0", n, err)
+	}
+}
+
+// SetSessionTitle sets and clears a session's title; ownership is enforced.
+func TestSetSessionTitle(t *testing.T) {
+	s := testStore(t)
+	u1 := mustUser(t, s, "alice")
+	u2 := mustUser(t, s, "bob")
+	sid, err := s.UpsertSession(SessionUpsert{UserID: u1.ID, Agent: "kimi-code", ExternalSessionID: "s", Title: "original"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.SetSessionTitle(sid, u1.ID, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := s.GetSession(sid, u1.ID)
+	if sess.Title != "renamed" {
+		t.Errorf("title = %q, want renamed", sess.Title)
+	}
+	// Clearing with "" is allowed (unlike ingest upsert, where empty never
+	// overwrites).
+	if err := s.SetSessionTitle(sid, u1.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = s.GetSession(sid, u1.ID)
+	if sess.Title != "" {
+		t.Errorf("title = %q, want cleared", sess.Title)
+	}
+	if err := s.SetSessionTitle(sid, u2.ID, "x"); err != ErrNotFound {
+		t.Errorf("other user's session: want ErrNotFound, got %v", err)
+	}
+	if err := s.SetSessionTitle(999999, u1.ID, "x"); err != ErrNotFound {
+		t.Errorf("missing session: want ErrNotFound, got %v", err)
+	}
+}
+
+// The list view carries TaskCount (sessions sharing the label) so the UI can
+// show group size on every row; empty-task sessions report 0.
+func TestListSessionsTaskCount(t *testing.T) {
+	s := testStore(t)
+	u := mustUser(t, s, "alice")
+	for _, seed := range []struct{ ext, task string }{
+		{"s1", "payment"}, {"s2", "payment"}, {"s3", "other"}, {"s4", ""},
+	} {
+		if _, err := s.UpsertSession(SessionUpsert{
+			UserID: u.ID, Agent: "kimi-code", ExternalSessionID: seed.ext, Task: seed.task,
+			StartedAt: "2026-01-01T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, total, err := s.ListSessions(SessionFilter{UserID: u.ID})
+	if err != nil || total != 4 {
+		t.Fatalf("total=%d err=%v", total, err)
+	}
+	byExt := map[string]*Session{}
+	for _, sess := range got {
+		byExt[sess.ExternalSessionID] = sess
+	}
+	if n := byExt["s1"].TaskCount; n != 2 {
+		t.Errorf("s1 TaskCount = %d, want 2", n)
+	}
+	if n := byExt["s3"].TaskCount; n != 1 {
+		t.Errorf("s3 TaskCount = %d, want 1 (itself)", n)
+	}
+	if n := byExt["s4"].TaskCount; n != 0 {
+		t.Errorf("s4 TaskCount = %d, want 0 (no task)", n)
+	}
+}
+
+// A manual link without a commit hash means "this session belongs to the
+// project" (never-committed subprocess work): it counts for project
+// membership and the repo filter, but yields no LatestCommit and never
+// shadows a real commit.
+func TestProjectOnlyLink(t *testing.T) {
+	s := testStore(t)
+	u := mustUser(t, s, "alice")
+	sid, err := s.UpsertSession(SessionUpsert{
+		UserID: u.ID, Agent: "opencode", ExternalSessionID: "s", StartedAt: "2026-01-01T00:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddGitLink(sid, "git@x.com:a/r.git", "", nil, "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	projects, err := s.ListProjects(u.ID)
+	if err != nil || len(projects) != 1 || projects[0].RepoURL != "x.com/a/r" {
+		t.Fatalf("projects = %+v err=%v, want the linked repo", projects, err)
+	}
+	got, total, err := s.ListSessions(SessionFilter{UserID: u.ID, Repo: "x.com/a/r"})
+	if err != nil || total != 1 || len(got) != 1 {
+		t.Fatalf("repo filter: total=%d rows=%d err=%v", total, len(got), err)
+	}
+	if got[0].LatestCommit != "" {
+		t.Errorf("LatestCommit = %q, want empty for a project-only link", got[0].LatestCommit)
+	}
+	// A real commit added later becomes LatestCommit; the project-only row
+	// must not shadow it.
+	if _, _, err := s.AddGitLink(sid, "x.com/a/r", "abc123", nil, "auto"); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ = s.ListSessions(SessionFilter{UserID: u.ID})
+	if got[0].LatestCommit != "abc123" {
+		t.Errorf("LatestCommit = %q, want abc123", got[0].LatestCommit)
+	}
+	// Commit filters never match the empty-hash row.
+	if _, total, _ := s.ListSessions(SessionFilter{UserID: u.ID, Repo: "x.com/a/r", Commit: "zzz"}); total != 0 {
+		t.Errorf("commit mismatch: total=%d, want 0", total)
+	}
+}
+
+// List rows carry LinkedRepos (git_links membership) so the UI can show
+// project relations beyond the main repo_url: project-only links included,
+// duplicates folded, sorted deterministically.
+func TestListSessionsLinkedRepos(t *testing.T) {
+	s := testStore(t)
+	u := mustUser(t, s, "alice")
+	sid, err := s.UpsertSession(SessionUpsert{
+		UserID: u.ID, Agent: "opencode", ExternalSessionID: "s",
+		RepoURL: "x.com/a/r", StartedAt: "2026-01-01T00:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Main repo also linked (auto head_commit), an extra repo, a
+	// project-only link, and a duplicate spelling of the extra repo.
+	for _, l := range []struct{ repo, commit string }{
+		{"x.com/a/r", "abc123"},
+		{"git@x.com:extra/r.git", "def456"},
+		{"x.com/proj-only", ""},
+		{"https://x.com/extra/r", "999000"},
+	} {
+		if _, _, err := s.AddGitLink(sid, l.repo, l.commit, nil, "auto"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, total, err := s.ListSessions(SessionFilter{UserID: u.ID})
+	if err != nil || total != 1 || len(got) != 1 {
+		t.Fatalf("total=%d rows=%d err=%v", total, len(got), err)
+	}
+	want := []string{"x.com/a/r", "x.com/extra/r", "x.com/proj-only"}
+	if fmt.Sprint(got[0].LinkedRepos) != fmt.Sprint(want) {
+		t.Errorf("LinkedRepos = %v, want %v", got[0].LinkedRepos, want)
+	}
+	// No links → nil, omitted from JSON by the server layer.
+	sid2, _ := s.UpsertSession(SessionUpsert{
+		UserID: u.ID, Agent: "kimi-code", ExternalSessionID: "s2", StartedAt: "2026-01-02T00:00:00Z"})
+	_ = sid2
+	got, _, _ = s.ListSessions(SessionFilter{UserID: u.ID})
+	for _, sess := range got {
+		if sess.ExternalSessionID == "s2" && len(sess.LinkedRepos) != 0 {
+			t.Errorf("s2 LinkedRepos = %v, want none", sess.LinkedRepos)
+		}
+	}
+}
+
+// ListTaskTranscript merges a task group's messages across sessions,
+// interleaved by created_at (oldest-first); limit keeps the most recent
+// entries; results are user-isolated; an empty group is a no-error zero.
+func TestListTaskTranscript(t *testing.T) {
+	s := testStore(t)
+	u1 := mustUser(t, s, "alice")
+	u2 := mustUser(t, s, "bob")
+	mk := func(u int64, agent, ext, task, started string) int64 {
+		id, err := s.UpsertSession(SessionUpsert{
+			UserID: u, Agent: agent, ExternalSessionID: ext, Task: task,
+			Title: "t-" + ext, StartedAt: started})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a1 := mk(u1.ID, "kimi-code", "a1", "relay", "2026-01-01T00:00:00Z")
+	a2 := mk(u1.ID, "opencode", "a2", "relay", "2026-01-02T00:00:00Z")
+	mk(u1.ID, "zcode", "a3", "other", "2026-01-03T00:00:00Z")
+	b1 := mk(u2.ID, "kimi-code", "b1", "relay", "2026-01-04T00:00:00Z")
+
+	msg := func(sid int64, seq int64, at, content string) {
+		if _, err := s.InsertMessages(sid, []Message{
+			{Seq: seq, Role: "user", Content: content, CreatedAt: at}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Timestamps interleave the two relay sessions of alice.
+	msg(a1, 1, "2026-01-01T10:00:00Z", "a1-m1")
+	msg(a2, 1, "2026-01-01T10:05:00Z", "a2-m1")
+	msg(a1, 2, "2026-01-01T10:10:00Z", "a1-m2")
+	msg(a2, 2, "2026-01-01T11:00:00Z", "a2-m2")
+	msg(b1, 1, "2026-01-04T12:00:00Z", "b1-m1")
+
+	sessions, entries, err := s.ListTaskTranscript(u1.ID, "relay", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 || sessions[0].ID != a1 || sessions[1].ID != a2 {
+		t.Fatalf("sessions = %+v, want [a1 a2] by started_at", sessions)
+	}
+	if n := sessions[0].MessageCount; n != 2 {
+		t.Errorf("session message_count = %d, want 2", n)
+	}
+	wantOrder := []string{"a1-m1", "a2-m1", "a1-m2", "a2-m2"}
+	if len(entries) != len(wantOrder) {
+		t.Fatalf("entries = %d, want %d", len(entries), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if entries[i].Content != want {
+			t.Errorf("entries[%d] = %q, want %q (created_at interleave)", i, entries[i].Content, want)
+		}
+	}
+	e := entries[1]
+	if e.SessionID != a2 || e.Agent != "opencode" || e.SessionTitle != "t-a2" ||
+		e.Seq != 1 || e.CreatedAt != "2026-01-01T10:05:00Z" {
+		t.Errorf("entry fields wrong: %+v", e)
+	}
+
+	// Limit keeps the most recent entries, delivered oldest-first.
+	_, limited, err := s.ListTaskTranscript(u1.ID, "relay", 2)
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("limited: n=%d err=%v, want 2", len(limited), err)
+	}
+	if limited[0].Content != "a1-m2" || limited[1].Content != "a2-m2" {
+		t.Errorf("limited = [%s %s], want the two newest oldest-first",
+			limited[0].Content, limited[1].Content)
+	}
+
+	// User isolation: bob sees only his own session.
+	bSessions, bEntries, err := s.ListTaskTranscript(u2.ID, "relay", 0)
+	if err != nil || len(bSessions) != 1 || bSessions[0].ID != b1 ||
+		len(bEntries) != 1 || bEntries[0].Content != "b1-m1" {
+		t.Fatalf("bob's view: sessions=%d entries=%d err=%v", len(bSessions), len(bEntries), err)
+	}
+
+	// Empty group: no error, empty results.
+	sessions, entries, err = s.ListTaskTranscript(u1.ID, "missing", 0)
+	if err != nil || len(sessions) != 0 || len(entries) != 0 {
+		t.Errorf("empty group: sessions=%d entries=%d err=%v, want zeros",
+			len(sessions), len(entries), err)
 	}
 }

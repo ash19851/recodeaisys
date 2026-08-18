@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -17,10 +18,16 @@ import (
 
 // Server wires the HTTP routes to the store.
 type Server struct {
-	st     *store.Store
-	au     *auth.Service
-	mux    *http.ServeMux
-	login  *loginLimiter
+	st    *store.Store
+	au    *auth.Service
+	mux   *http.ServeMux
+	login *loginLimiter
+	// selfExe is the server's own binary captured at startup; keeping the fd
+	// open pins the inode so /dl/recall keeps working even when the on-disk
+	// binary is replaced or deleted after start. Nil when unreadable at
+	// startup (handleDownload then retries lazily).
+	selfExe  *os.File
+	selfSize int64
 }
 
 // New builds the server and registers all routes.
@@ -41,6 +48,10 @@ func (s *Server) routes() {
 	m.Handle("GET /api/v1/sessions", s.au.RequireAuth(http.HandlerFunc(s.handleListSessions)))
 	m.Handle("GET /api/v1/projects", s.au.RequireAuth(http.HandlerFunc(s.handleListProjects)))
 	m.Handle("GET /api/v1/sessions/{id}", s.au.RequireAuth(http.HandlerFunc(s.handleGetSession)))
+	m.Handle("POST /api/v1/sessions/{id}/task", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleSetTask))))
+	m.Handle("POST /api/v1/sessions/{id}/title", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleSetTitle))))
+	m.Handle("POST /api/v1/tasks/rename", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleRenameTask))))
+	m.Handle("GET /api/v1/tasks/{label}/transcript", s.au.RequireAuth(http.HandlerFunc(s.handleTaskTranscript)))
 	m.Handle("GET /api/v1/sessions/{id}/links", s.au.RequireAuth(http.HandlerFunc(s.handleListLinks)))
 	m.Handle("POST /api/v1/sessions/{id}/links", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleCreateLink))))
 	m.Handle("DELETE /api/v1/links/{id}", s.au.RequireAuth(s.au.RequireWrite(http.HandlerFunc(s.handleDeleteLink))))

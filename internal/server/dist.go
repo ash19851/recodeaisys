@@ -2,19 +2,51 @@ package server
 
 import (
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
-// openSelfExe opens the running binary for streaming download.
-func openSelfExe() (*os.File, error) {
-	return os.Open("/proc/self/exe")
+// openSelfExe opens the running binary for streaming download and reports
+// its size. /proc/self/exe is tried first, with the os.Executable path as
+// fallback for environments where procfs is restricted.
+func openSelfExe() (*os.File, int64, error) {
+	if f, err := os.Open("/proc/self/exe"); err == nil {
+		return fileSize(f)
+	}
+	path, err := os.Executable()
+	if err != nil {
+		return nil, 0, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	return fileSize(f)
+}
+
+func fileSize(f *os.File) (*os.File, int64, error) {
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return f, st.Size(), nil
 }
 
 // mountDist registers the unauthenticated distribution endpoints used by
 // the one-line installer: GET /install.sh and GET /dl/recall.
 func (s *Server) mountDist() {
+	f, size, err := openSelfExe()
+	if err != nil {
+		// Retried lazily per request, but a failure here usually means
+		// /dl/recall is dead — make it visible in the server log.
+		log.Printf("dist: own executable unreadable, /dl/recall will retry per request: %v", err)
+	} else {
+		s.selfExe, s.selfSize = f, size
+	}
 	s.mux.HandleFunc("GET /install.sh", s.handleInstallSh)
 	s.mux.HandleFunc("GET /dl/recall", s.handleDownload)
 }
@@ -68,16 +100,23 @@ func (s *Server) handleInstallSh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	f, err := openSelfExe()
-	if err != nil {
-		http.Error(w, "binary unavailable", http.StatusInternalServerError)
-		return
+	f, size := s.selfExe, s.selfSize
+	if f == nil {
+		// Startup capture failed: retry on demand (procfs may only have
+		// been unavailable transiently or under a sandbox).
+		var err error
+		if f, size, err = openSelfExe(); err != nil {
+			http.Error(w, "binary unavailable", http.StatusInternalServerError)
+			return
+		}
+		defer f.Close()
 	}
-	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="recall"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	// SectionReader reads via ReadAt (pread): concurrent requests on the
+	// shared startup fd are safe, and the pinned inode keeps serving the
+	// original bytes even if the binary file was replaced or deleted.
+	http.ServeContent(w, r, "recall", time.Time{}, io.NewSectionReader(f, 0, size))
 }
 
 // InstallScript renders the one-line installer for the given base URL.

@@ -46,8 +46,14 @@ type Payload struct {
 	Final             bool      `json:"final,omitempty"`
 	RepoURL           string    `json:"repo_url,omitempty"`
 	HeadCommit        string    `json:"head_commit,omitempty"`
-	NewCommits        []Commit  `json:"new_commits,omitempty"`
-	Messages          []Message `json:"messages,omitempty"`
+	// Project is the value of a .recall.toml marker found above Cwd, in
+	// normalized repo form. It lets sessions associate with a logical project
+	// when git detection yields nothing (non-git dirs) or when the project
+	// spans several repos. The server treats it as repo fallback plus a
+	// commit-less git_links membership row.
+	Project    string    `json:"project,omitempty"`
+	NewCommits []Commit  `json:"new_commits,omitempty"`
+	Messages   []Message `json:"messages,omitempty"`
 }
 
 // Deps are the external effects of Run, injectable for tests.
@@ -115,6 +121,11 @@ func Run(ctx context.Context, d Deps, agent, sessionID string, files []string, c
 	p.HeadCommit = g.HeadCommit
 	for _, c := range g.NewCommits {
 		p.NewCommits = append(p.NewCommits, Commit{RepoURL: g.RepoURL, CommitHash: c})
+	}
+	// Project marker: fallback when git found nothing (non-git cwd), or an
+	// additional logical-project membership when it names another repo.
+	if marker := FindMarkerProject(cwd); marker != "" && marker != p.RepoURL {
+		p.Project = marker
 	}
 
 	body, err := json.Marshal(p)

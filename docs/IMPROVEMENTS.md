@@ -166,6 +166,16 @@
       项目裂成多组）；多仓库 session 归属依赖 6。排期紧随 5/6。
     - 落地说明：列表行 commit 短 hash 已随本项实现（`latest_commit` 字段，
       最近一条 git_links）；消息数展示仍留给 25。
+39. **（已落地，2026-08-18）ingest enrichment 与 `.recall.toml` 项目标记**：
+    编排工作流（如 kimi 经 herdr 调 opencode）中执行方 agent 不允许提交代码，
+    且 opencode 插件走 `recall ingest` 只带 `cwd`、从不做 git 探测——会话完全
+    没有项目归属。方案：CLI 在 ingest 前统一补空字段（`collect.EnrichPayload`）：
+    task 取 `RECALL_TASK_ID`（顺带坐实 skill 文档既有的承诺）、`repo_url` 为空时
+    跑 `gitlink.Detect`、再从 `cwd` 向上找 `.recall.toml`（`project = "host/o/r"`，
+    复用归一化 repo 命名空间，可提交进 git 共享）——git 无结果时作归属兜底，
+    与 repo 不同时作跨仓库逻辑项目归属（ingest JSON 新增 `project` 字段，
+    服务端回填 repo_url 或写空 `commit_hash` 的 `git_links` 归属行）。
+    显式字段不覆盖；服务端 schema 无迁移。
 
 ### CLI
 

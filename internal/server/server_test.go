@@ -534,6 +534,74 @@ func TestLoginRateLimit(t *testing.T) {
 	}
 }
 
+// The ingest `project` field (marker-file association) backfills the
+// session's repo_url when empty, and otherwise adds a commit-less
+// membership link so the session joins the logical project too.
+func TestIngestProjectField(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser("alice", "pw-secret-1", false)
+	tok := e.tokenFor(u)
+
+	// project only: repo_url backfilled (normalized), project listed.
+	code, res := e.ingest(tok, map[string]any{
+		"agent": "opencode", "external_session_id": "p1",
+		"project":  "git@GitHub.com:Mono/Main.git",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "hi"}},
+	})
+	if code != 200 {
+		t.Fatalf("ingest: %d %v", code, res)
+	}
+	sid := num(res["session_id"])
+	code, detail := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid), tok, "", nil)
+	if code != 200 || str(detail["session"].(map[string]any)["repo_url"]) != "github.com/Mono/Main" {
+		t.Fatalf("repo backfill: %d %v", code, detail["session"])
+	}
+
+	// repo_url + different project: commit-less membership link added.
+	code, res = e.ingest(tok, map[string]any{
+		"agent": "opencode", "external_session_id": "p2",
+		"repo_url": "x.com/a/r", "head_commit": "abc123",
+		"project":  "x.com/mono/main",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "hi"}},
+	})
+	if code != 200 {
+		t.Fatalf("ingest2: %d %v", code, res)
+	}
+	sid2 := num(res["session_id"])
+	code, linksRes := e.do("GET", "/api/v1/sessions/"+fmt.Sprint(sid2)+"/links", tok, "", nil)
+	if code != 200 {
+		t.Fatalf("links: %d", code)
+	}
+	var headLink, projectLink bool
+	for _, raw := range linksRes["git_links"].([]any) {
+		l := raw.(map[string]any)
+		if str(l["repo_url"]) == "x.com/a/r" && str(l["commit_hash"]) == "abc123" {
+			headLink = true
+		}
+		if str(l["repo_url"]) == "x.com/mono/main" && str(l["commit_hash"]) == "" && str(l["created_by"]) == "auto" {
+			projectLink = true
+		}
+	}
+	if !headLink || !projectLink {
+		t.Errorf("links = %v, want head link + commit-less project link", linksRes["git_links"])
+	}
+
+	// The projects view folds everything: p1 under github.com/Mono/Main,
+	// p2 under both its repo and the logical project.
+	code, res = e.do("GET", "/api/v1/projects", tok, "", nil)
+	if code != 200 {
+		t.Fatalf("projects: %d", code)
+	}
+	got := map[string]float64{}
+	for _, raw := range res["projects"].([]any) {
+		p := raw.(map[string]any)
+		got[str(p["repo_url"])] = num(p["session_count"])
+	}
+	if got["github.com/Mono/Main"] != 1 || got["x.com/a/r"] != 1 || got["x.com/mono/main"] != 1 {
+		t.Errorf("projects = %v", got)
+	}
+}
+
 // Ingest rejects message seq < 1.
 func TestIngestSeqValidation(t *testing.T) {
 	e := newEnv(t)
@@ -746,6 +814,18 @@ func TestReadOnlyTokenMatrix(t *testing.T) {
 	if code, _ := e.do("DELETE", "/api/v1/links/1", roTok, "", nil); code != 403 {
 		t.Errorf("delete link: %d, want 403", code)
 	}
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/task", sid), roTok, "",
+		map[string]any{"task": "x"}); code != 403 {
+		t.Errorf("set task: %d, want 403", code)
+	}
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/title", sid), roTok, "",
+		map[string]any{"title": "x"}); code != 403 {
+		t.Errorf("set title: %d, want 403", code)
+	}
+	if code, _ := e.do("POST", "/api/v1/tasks/rename", roTok, "",
+		map[string]any{"from": "x", "to": "y"}); code != 403 {
+		t.Errorf("rename task: %d, want 403", code)
+	}
 	if code, _ := e.do("DELETE", fmt.Sprintf("/api/v1/sessions/%d", sid), roTok, "", nil); code != 403 {
 		t.Errorf("delete session: %d, want 403", code)
 	}
@@ -828,6 +908,238 @@ func TestDeleteAndPruneEndpoints(t *testing.T) {
 	// Bob's data intact.
 	if code, l := e.do("GET", "/api/v1/sessions", tok2, "", nil); code != 200 || num(l["total"]) != 1 {
 		t.Errorf("bob after alice's prune: %d total=%v", code, l["total"])
+	}
+}
+
+// POST /api/v1/sessions/{id}/task sets/clears the task label (the web UI's
+// way to link sessions into one group); owner-only, returns the session.
+func TestSetTaskEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+	_, r := e.ingest(tok1, map[string]any{"agent": "manual", "external_session_id": "t1"})
+	sid := int64(num(r["session_id"]))
+
+	code, res := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/task", sid), tok1, "",
+		map[string]any{"task": "payment"})
+	if code != 200 {
+		t.Fatalf("set task: %d %v", code, res)
+	}
+	if str(res["session"].(map[string]any)["task"]) != "payment" {
+		t.Errorf("response task = %v", res["session"])
+	}
+	// The label is immediately usable as a list filter.
+	if _, l := e.do("GET", "/api/v1/sessions?task=payment", tok1, "", nil); num(l["total"]) != 1 {
+		t.Errorf("task filter after set: total=%v", l["total"])
+	}
+	// Other users cannot retitle it.
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/task", sid), tok2, "",
+		map[string]any{"task": "x"}); code != 404 {
+		t.Errorf("cross-user set task: %d, want 404", code)
+	}
+	// Clearing ungroups the session.
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/task", sid), tok1, "",
+		map[string]any{"task": ""}); code != 200 {
+		t.Errorf("clear task: %d", code)
+	}
+	if _, l := e.do("GET", "/api/v1/sessions?task=payment", tok1, "", nil); num(l["total"]) != 0 {
+		t.Errorf("task filter after clear: total=%v", l["total"])
+	}
+}
+
+// POST /api/v1/tasks/rename {from, to} relabels the caller's whole task
+// group (empty to dissolves it); from is required, a missing from reports
+// updated=0, read-only tokens are rejected.
+func TestRenameTaskEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+	for _, ext := range []string{"g1", "g2"} {
+		e.ingest(tok1, map[string]any{"agent": "manual", "external_session_id": ext, "task": "old"})
+	}
+	e.ingest(tok2, map[string]any{"agent": "manual", "external_session_id": "g3", "task": "old"})
+	// A read-only token for the matrix-style check below.
+	_, res := e.do("POST", "/api/v1/tokens", tok1, "", map[string]any{"name": "ro", "read_only": true})
+	roTok, _ := res["token"].(string)
+
+	code, res := e.do("POST", "/api/v1/tasks/rename", tok1, "",
+		map[string]any{"from": "old", "to": "new"})
+	if code != 200 || num(res["updated"]) != 2 {
+		t.Fatalf("rename: %d %v, want 200 updated=2", code, res)
+	}
+	if _, l := e.do("GET", "/api/v1/sessions?task=new", tok1, "", nil); num(l["total"]) != 2 {
+		t.Errorf("task filter after rename: total=%v, want 2", l["total"])
+	}
+	// Bob's group is isolated.
+	if _, l := e.do("GET", "/api/v1/sessions?task=old", tok2, "", nil); num(l["total"]) != 1 {
+		t.Errorf("bob's group touched by alice's rename: total=%v", l["total"])
+	}
+	// Dissolve with an empty to.
+	if code, res := e.do("POST", "/api/v1/tasks/rename", tok1, "",
+		map[string]any{"from": "new", "to": ""}); code != 200 || num(res["updated"]) != 2 {
+		t.Errorf("dissolve: %d %v, want 200 updated=2", code, res)
+	}
+	if _, l := e.do("GET", "/api/v1/sessions?task=new", tok1, "", nil); num(l["total"]) != 0 {
+		t.Errorf("task filter after dissolve: total=%v", l["total"])
+	}
+	// from is required.
+	if code, _ := e.do("POST", "/api/v1/tasks/rename", tok1, "",
+		map[string]any{"from": "", "to": "x"}); code != 400 {
+		t.Errorf("empty from: %d, want 400", code)
+	}
+	// Missing from is not an error.
+	if code, res := e.do("POST", "/api/v1/tasks/rename", tok1, "",
+		map[string]any{"from": "nope", "to": "x"}); code != 200 || num(res["updated"]) != 0 {
+		t.Errorf("missing from: %d %v, want 200 updated=0", code, res)
+	}
+	// Read-only tokens cannot rename.
+	if code, _ := e.do("POST", "/api/v1/tasks/rename", roTok, "",
+		map[string]any{"from": "old", "to": "x"}); code != 403 {
+		t.Errorf("read-only rename: %d, want 403", code)
+	}
+}
+
+// POST /api/v1/sessions/{id}/title {title} renames the session (empty
+// allowed); owner-only (404 otherwise), read-only tokens rejected.
+func TestSetTitleEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+	_, r := e.ingest(tok1, map[string]any{
+		"agent": "manual", "external_session_id": "t1", "title": "original"})
+	sid := int64(num(r["session_id"]))
+
+	code, res := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/title", sid), tok1, "",
+		map[string]any{"title": "renamed"})
+	if code != 200 {
+		t.Fatalf("set title: %d %v", code, res)
+	}
+	if str(res["session"].(map[string]any)["title"]) != "renamed" {
+		t.Errorf("response title = %v", res["session"])
+	}
+	if num(res["session"].(map[string]any)["id"]) != float64(sid) {
+		t.Errorf("response session id = %v", res["session"])
+	}
+	// Empty title is allowed.
+	if code, res := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/title", sid), tok1, "",
+		map[string]any{"title": ""}); code != 200 || str(res["session"].(map[string]any)["title"]) != "" {
+		t.Errorf("clear title: %d %v", code, res)
+	}
+	// Other users cannot rename.
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/title", sid), tok2, "",
+		map[string]any{"title": "x"}); code != 404 {
+		t.Errorf("cross-user set title: %d, want 404", code)
+	}
+	// Read-only tokens cannot rename.
+	_, tr := e.do("POST", "/api/v1/tokens", tok1, "", map[string]any{"name": "ro", "read_only": true})
+	roTok, _ := tr["token"].(string)
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/title", sid), roTok, "",
+		map[string]any{"title": "x"}); code != 403 {
+		t.Errorf("read-only set title: %d, want 403", code)
+	}
+	// Bad session id.
+	if code, _ := e.do("POST", "/api/v1/sessions/abc/title", tok1, "",
+		map[string]any{"title": "x"}); code != 400 {
+		t.Errorf("bad session id: %d, want 400", code)
+	}
+}
+
+// GET /api/v1/tasks/{label}/transcript returns the group's sessions and the
+// merged message timeline (user-isolated); the label round-trips through
+// PathUnescape (spaces/slashes); anonymous is 401, read-only tokens may
+// read it.
+func TestTaskTranscriptEndpoint(t *testing.T) {
+	e := newEnv(t)
+	u1 := e.createUser("alice", "pw-secret-1", false)
+	u2 := e.createUser("bob", "pw-secret-2", false)
+	tok1, tok2 := e.tokenFor(u1), e.tokenFor(u2)
+
+	_, r1 := e.ingest(tok1, map[string]any{
+		"agent": "kimi-code", "external_session_id": "r1", "task": "relay", "title": "first leg",
+		"messages": []map[string]any{
+			{"seq": 1, "role": "user", "content": "first message", "created_at": "2026-01-01T10:00:00Z"}},
+	})
+	_, r2 := e.ingest(tok1, map[string]any{
+		"agent": "opencode", "external_session_id": "r2", "task": "relay", "title": "second leg",
+		"messages": []map[string]any{
+			{"seq": 1, "role": "assistant", "content": "second message", "created_at": "2026-01-01T11:00:00Z"}},
+	})
+	sid1, sid2 := num(r1["session_id"]), num(r2["session_id"])
+	e.ingest(tok2, map[string]any{
+		"agent": "zcode", "external_session_id": "r3", "task": "relay",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "bob message"}},
+	})
+
+	code, res := e.do("GET", "/api/v1/tasks/relay/transcript", tok1, "", nil)
+	if code != 200 {
+		t.Fatalf("transcript: %d %v", code, res)
+	}
+	sessions := res["sessions"].([]any)
+	if len(sessions) != 2 {
+		t.Fatalf("sessions = %d, want 2 (user-isolated)", len(sessions))
+	}
+	first := sessions[0].(map[string]any)
+	if num(first["id"]) != sid1 || num(first["message_count"]) != 1 {
+		t.Errorf("first session wrong: %v", first)
+	}
+	entries := res["entries"].([]any)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	e1 := entries[0].(map[string]any)
+	if num(e1["session_id"]) != sid1 || str(e1["agent"]) != "kimi-code" ||
+		str(e1["session_title"]) != "first leg" || num(e1["seq"]) != 1 ||
+		str(e1["role"]) != "user" || str(e1["content"]) != "first message" ||
+		str(e1["created_at"]) != "2026-01-01T10:00:00Z" {
+		t.Errorf("entry[0] fields wrong: %v", e1)
+	}
+	if num(entries[1].(map[string]any)["session_id"]) != sid2 {
+		t.Errorf("entries not interleaved oldest-first: %v", entries)
+	}
+
+	// limit keeps the newest entry.
+	_, limited := e.do("GET", "/api/v1/tasks/relay/transcript?limit=1", tok1, "", nil)
+	le := limited["entries"].([]any)
+	if len(le) != 1 || str(le[0].(map[string]any)["content"]) != "second message" {
+		t.Errorf("limit=1: %v, want the newest entry", le)
+	}
+	if code, _ := e.do("GET", "/api/v1/tasks/relay/transcript?limit=0", tok1, "", nil); code != 400 {
+		t.Errorf("limit=0: %d, want 400", code)
+	}
+
+	// Bob sees only his own group member.
+	_, bRes := e.do("GET", "/api/v1/tasks/relay/transcript", tok2, "", nil)
+	if n := len(bRes["sessions"].([]any)); n != 1 {
+		t.Errorf("bob's sessions = %d, want 1", n)
+	}
+
+	// Label with a space and a slash round-trips through PathUnescape.
+	e.ingest(tok1, map[string]any{
+		"agent": "manual", "external_session_id": "r4", "task": "sp ace/sl",
+		"messages": []map[string]any{{"seq": 1, "role": "user", "content": "sp message"}},
+	})
+	if code, res := e.do("GET", "/api/v1/tasks/sp%20ace%2Fsl/transcript", tok1, "", nil); code != 200 ||
+		len(res["sessions"].([]any)) != 1 || len(res["entries"].([]any)) != 1 {
+		t.Errorf("special-char label: %d %v, want 200 with 1 session/entry", code, res)
+	}
+
+	// Anonymous is rejected; read-only tokens may read (GET endpoint).
+	if code, _ := e.do("GET", "/api/v1/tasks/relay/transcript", "", "", nil); code != 401 {
+		t.Errorf("anonymous transcript: %d, want 401", code)
+	}
+	_, tr := e.do("POST", "/api/v1/tokens", tok1, "", map[string]any{"name": "ro", "read_only": true})
+	roTok, _ := tr["token"].(string)
+	if code, _ := e.do("GET", "/api/v1/tasks/relay/transcript", roTok, "", nil); code != 200 {
+		t.Errorf("read-only transcript: %d, want 200", code)
+	}
+
+	// Unknown label: 200 with empty lists (matches list-endpoint semantics).
+	if code, res := e.do("GET", "/api/v1/tasks/missing/transcript", tok1, "", nil); code != 200 ||
+		len(res["sessions"].([]any)) != 0 || len(res["entries"].([]any)) != 0 {
+		t.Errorf("unknown label: %d %v, want 200 empty", code, res)
 	}
 }
 
@@ -1078,9 +1390,18 @@ func TestManualLinkLifecycle(t *testing.T) {
 	if code != 200 || num(l2["id"]) != float64(linkID) || str(l2["note"]) != "hotfix" {
 		t.Errorf("duplicate link: %d %v", code, l2)
 	}
-	// Missing fields.
-	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), tok, "", map[string]any{"repo_url": "x"}); code != 400 {
-		t.Errorf("missing commit: got %d, want 400", code)
+	// commit_hash is optional since project-only links: omitting it creates
+	// a "belongs to repo" link (empty hash), which is deletable as usual.
+	code, pl := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), tok, "", map[string]any{"repo_url": "x/proj-only"})
+	if code != 201 || str(pl["commit_hash"]) != "" {
+		t.Fatalf("project-only link: %d %v", code, pl)
+	}
+	if code, _ := e.do("DELETE", fmt.Sprintf("/api/v1/links/%d", int64(num(pl["id"]))), tok, "", nil); code != 204 {
+		t.Errorf("delete project-only link: got %d, want 204", code)
+	}
+	// repo_url is still required.
+	if code, _ := e.do("POST", fmt.Sprintf("/api/v1/sessions/%d/links", sid), tok, "", map[string]any{"commit_hash": "x"}); code != 400 {
+		t.Errorf("missing repo: got %d, want 400", code)
 	}
 	// Bad session id.
 	if code, _ := e.do("POST", "/api/v1/sessions/abc/links", tok, "", map[string]any{"repo_url": "x", "commit_hash": "y"}); code != 400 {

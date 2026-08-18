@@ -94,9 +94,14 @@ recall doctor    # 应全为 OK；若提示 ~/.local/bin 不在 PATH，把它加
 
 ## 故障排查
 
+- 网页能开、`/dl/recall` 下载报 500（`binary unavailable`）：镜像是用**没有读权限**的二进制
+  打出来的（飞牛网页上传可能把权限位弄丢成「只可执行」；进程启动只需 `+x`，但下载需要读权限）。
+  修复：确认 NAS 上 `ls -l recall` 至少带 `r`（不对就 `chmod 644 recall`），然后
+  `docker compose build --no-cache && docker compose up -d --force-recreate`。
+  新版 Dockerfile 已用 `RUN chmod 0755` 强制权限，重新上传部署包后不会再踩。
 - 启动报 `exec: "recall": executable file not found in $PATH`：先确认 NAS 上的二进制完整——
-  `ls -l recall` 应为 **11165858 字节**，`md5sum recall` 应为 **7e2c2725f254512fc2ec54866082f1d6**；
-  不一致就重新上传。然后**强制重建镜像**（界面上的"重启/重建"可能不会触发 build）：
+  `ls -l recall` 与 `md5sum recall` 的结果应和开发机上刚编译出的文件一致（每次构建都会变，
+  以开发机为准）；不一致就重新上传。然后**强制重建镜像**（界面上的"重启/重建"可能不会触发 build）：
   `docker compose build --no-cache && docker compose up -d`。
 - 页面打不开：`docker compose logs recall`；确认 fnOS 防火墙/安全组放行 8080。
 - agent 上报 401：token 错了或用了别的用户的 token；token 只认创建时显示的明文。

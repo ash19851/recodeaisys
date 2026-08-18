@@ -16,7 +16,6 @@ import (
 	"recordaisys/internal/config"
 	"recordaisys/internal/gitlink"
 )
-
 func cmdCollect(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: recall collect <agent> [--session-id S] [--cwd D] [--transcript-path P] [--hook-json] [--final]")
@@ -138,6 +137,21 @@ func cmdIngest(args []string) error {
 		return fmt.Errorf("ingest: empty stdin")
 	}
 
+	// Enrich empty fields (task env, git state detected from cwd, project
+	// marker) so senders like the opencode plugin — which report cwd but
+	// never run git detection themselves — still associate with the project.
+	// Unparseable bodies are posted as-is, keeping the pipe transparent.
+	var p collect.Payload
+	if err := json.Unmarshal(body, &p); err == nil && p.Agent != "" && p.ExternalSessionID != "" {
+		if state, err := config.LoadState(); err == nil {
+			st := state.Get(config.SessionKey(p.Agent, p.ExternalSessionID))
+			collect.EnrichPayload(&p, st.Head, gitlink.Detect)
+			if enriched, err := json.Marshal(p); err == nil {
+				body = enriched
+			}
+		}
+	}
+
 	cl, err := apiClient()
 	if err != nil {
 		return err
@@ -149,8 +163,7 @@ func cmdIngest(args []string) error {
 	os.Stdout.Write(resp)
 
 	// Refresh the local cursor so later "collect" runs stay incremental.
-	var p collect.Payload
-	if err := json.Unmarshal(body, &p); err == nil && p.Agent != "" && p.ExternalSessionID != "" {
+	if p.Agent != "" && p.ExternalSessionID != "" {
 		if err := advanceState(&p); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: state not updated: %v\n", err)
 		}
